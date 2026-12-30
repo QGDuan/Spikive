@@ -1,28 +1,24 @@
 {
-  "default": "V0.1",
-  "teacher": "SAM2",
-  "release": "gsn-v01-direct-release",
-  "versions": [
-    {
-      "name": "V0.1",
-      "decoder": "v0.1",
-      "family": "V0.1",
-      "main": true,
-      "role": "无 Mask 主流程",
-      "address": "feature",
-      "initial": "feature_conditioned",
-      "joint": true,
-      "mask_in_init": false,
-      "mask_in_joint_loss": false,
-      "runtime": "makePure11",
-      "terminal": true,
-      "fit": "U",
-      "source": [
-        "outputs/spikive-0/code/clean.py",
-        "outputs/spikive-0/code/observe.py",
-        "outputs/spikive-0/code/traces.cjs",
-        "outputs/spikive-0/code/joint.py"
-      ]
-    }
-  ]
+ "default": "V0.3",
+ "teacher": "SAM2",
+ "release": "gsn-v02-budget-release",
+ "versions": [
+  {
+   "name": "V0.3",
+   "decoder": "v0.3",
+   "inputs": [
+    "w14",
+    "clean"
+   ],
+   "joint": true,
+   "mlp": true,
+   "attention": true,
+   "mask_in_joint_loss": false,
+   "terminal": "sphere",
+   "rounds": [
+    "matched"
+   ],
+   "runtime": "makePure11"
+  }
+ ]
 }

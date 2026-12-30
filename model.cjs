@@ -8,9 +8,10 @@ const { inflateSync } = require('node:zlib');
 const registry = require('./versions/models.json');
 const spec = registry.versions[0];
 assert.equal(registry.versions.length, 1);
-assert.equal(spec.name, 'V0.1');
-assert.equal(spec.decoder, 'v0.1');
-const worker = require('./outputs/gsn-v01-direct-release/ray/worker29.js');
+assert.equal(spec.name, 'V0.3');
+assert.equal(spec.decoder, 'v0.3');
+const worker = require('./outputs/gsn-v02-budget-release/ray/worker29.js');
+const {predictMany29}=require('./outputs/gsn-v02-budget-release/ray/multi29.js');
 const root = path.resolve(process.env.SPIKIVE_ROOT || __dirname);
 const data = path.resolve(process.env.SPIKIVE_DATA || path.join(root, 'data'), 'spikive-0');
 const json = file => JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -45,42 +46,43 @@ global.W10read = async function readPacket(d, folder) {
   assert.equal(buf.length, d.packed);
   return inflateSync(buf, { maxOutputLength: d.raw });
 };
-async function load(scene) {
+async function load(scene, basis = 'w14') {
   const { n, f, xyz, adj, meta } = physical(scene);
-  const src = fs.readFileSync(path.join(web, 'joint01.js'), 'utf8').trim();
-  const index = JSON.parse(src.slice(src.indexOf('=')+1).replace(/;$/, ''));
-  const desc = index[spec.decoder]?.[scene];
-  assert(desc, 'Missing variant in release index');
+  const catalog = json(path.join(root, 'outputs', 'spikive-w14-budget', 'catalog.json'));
+  const {resolve} = require('./outputs/spikive-w14-budget/code/budget14.js');
+  const desc = resolve(catalog[scene],spec.decoder,'matched',basis);
   assert.equal(desc.version, spec.decoder);
   assert.equal(desc.scene, scene);
   assert.equal(desc.n, n);
   assert.equal(desc.featureSha, meta.f);
   assert.equal(desc.xyzSha, meta.xyz);
+  assert.equal(desc.adjSha, meta.adj);
   const link = await worker.loadJoint01(desc, () => {});
-  if (desc.shared) {
-    for (const k of ['xyz','adj','f']) assert.equal(sha(link[k]), meta[k]);
-  }
-
-  assert.equal(desc.mode, 'joint01');
-  assert(!link.direct01 && link.codes && link.W && link.beta01);
+  if (desc.shared) for (const k of ['xyz','adj','f']) assert.equal(sha(link[k]), meta[k]);
+  const w = link.budget;
+  assert.equal(w.slice(5,8).some(Boolean),spec.joint);
+  assert.equal(w.slice(40).some(Boolean),spec.mlp);
+  assert.equal(w.slice(8,40).some((x,k)=>k%4===2 && !!x),spec.attention);
   const net = worker.makePure11({ n, xyz, adj, ...link }, f, 'learned-odds');
-  return { net, packet: desc.sha };
+  function predict(prompts) {
+    if(!Array.isArray(prompts)||!prompts.length||!prompts.some(x=>x.label===1)||
+       !prompts.every(({id,label})=>Number.isSafeInteger(id)&&id>=0&&id<n&&(label===1||label===0))){
+      throw new RangeError('Expected one or more signed 3D seeds, including a positive seed');
+    }
+    return predictMany29(net,prompts);
+  }
+  return { net, packet:desc.sha, graph:desc.graph.sha, parameters:desc.param.sha, predict };
 }
-
 async function main(args) {
-  if (!args.length) {
-    console.log(JSON.stringify(spec, null, 2));
-    return;
+  if (!args.length) return console.log(JSON.stringify(spec, null, 2));
+  if (args.length < 2 || args.length > 3 || !/^\d+(?:,[+-]?\d+)*$/.test(args[1])) {
+    throw new Error('Usage: node model.cjs SCENE SEED[,+SEED,-SEED] [w14|clean]');
   }
-  if (args.length !== 2 || !/^\d+$/.test(args[1])) {
-    throw new Error('Usage: node model.cjs SCENE SEED');
-  }
-  const [scene, id] = args;
-  const { net, packet } = await load(scene);
-  const seed = Number(id);
-  assert(Number.isSafeInteger(seed) && seed >= 0 && seed < net.n);
-  const out = net.predict(seed);
-  console.log(JSON.stringify({ name:spec.name, scene, seed, packet, count:out.ids.length,
+  const [scene, ids, basis='w14'] = args;
+  const {packet,predict} = await load(scene,basis);
+  const clicks = ids.split(',').map(value=>({id:Math.abs(Number(value)),label:Number(!value.startsWith('-'))}));
+  const out = predict(clicks);
+  console.log(JSON.stringify({ name:spec.name, scene, clicks, basis, packet, count:out.ids.length,
     idsSha256:sha(out.ids), waves:out.waves, events:out.events }));
 }
 module.exports = { load, spec };

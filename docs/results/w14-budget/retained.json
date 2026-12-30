@@ -1,0 +1,22 @@
+{
+ "release": "34953256b032dacbe76e056ff78968c7fb48ed667ef531b57be3b2fa119becfb",
+ "previousRelease": "143c3a27cd4b53420e9f0c5deabd0876d9d5390b8964dec8bfbea7e47617b1ed",
+ "renamedFrom": "41142fc0a271ba69dbc41f46d5cec3221b9902beec8394b503b98887bb4f426b",
+ "previousVersion": {
+  "v0.0": "v0.0",
+  "v0.1": "v0.0-wb",
+  "v0.2": "v0.1",
+  "v0.3": "v0.2"
+ },
+ "matched": {
+  "identicalParameterPackets": 112,
+  "multiPromptChecks": 224,
+  "views": 9968,
+  "decodes": 3720
+ },
+ "sha256": {
+  "views": "66586689d6554941d29999fa44db75dc1814e252eb688abb1ad6b536b026503d",
+  "decodes": "d594c501c7ecbe0e44db7ba93ea65bfa23149d9d0cbc21f9a0c91bb3ea681648"
+ },
+ "pass": true
+}

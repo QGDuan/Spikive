@@ -1,0 +1,18 @@
+{
+ "manifest": "34953256b032dacbe76e056ff78968c7fb48ed667ef531b57be3b2fa119becfb",
+ "scenes": 28,
+ "versions": [
+  "v0.0",
+  "v0.1",
+  "v0.2",
+  "v0.3"
+ ],
+ "fits": 112,
+ "activeGraphs": 2,
+ "actualDecodes": 3720,
+ "sameOrderedV00": 465,
+ "identicalV00Masks": 1246,
+ "verifiedProjectionRows": 9968,
+ "summary": "b9f01c6ca81acfba4c8ea26593cd47ef8354617bbdeb0ebe29c321e87b0e786e",
+ "pass": true
+}

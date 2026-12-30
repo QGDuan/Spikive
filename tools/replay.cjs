@@ -1,41 +1,35 @@
 'use strict';
-// Verify ordered members AND bitmaps, including the original physical prompt.
-const {load,spec} = require('../model.cjs');
-const path = require('node:path'), fs = require('node:fs');
-const assert = require('node:assert/strict');
-const sha = bytes => require('node:crypto').createHash('sha256').update(bytes).digest('hex');
-const archive = path.join(process.env.SPIKIVE_ROOT || path.resolve(__dirname, '..'),
-  'outputs', 'spikive-01-direct', 'runtime');
-const arm = spec.raw_score_key || spec.name;
-async function sceneTest(scene) {
-  const {net,packet} = await load(scene);
-  const ref = JSON.parse(fs.readFileSync(path.join(archive,scene+'.json')));
-  assert.equal(ref.scene,scene);
-  assert.equal(ref.n,net.n);
-  assert.equal(ref.arms[arm].packet,packet);
-  const rows = ref.rows.filter(r=>r.arm===arm);
-  assert(rows.length);
-  for (const r of rows) {
-    const y = net.predict(r.seed);
-    const mask = Buffer.alloc(Math.ceil(net.n/8));
-    for(const j of y.ids) mask[j>>3] |= 128>>(j&7);
-    assert.equal(y.ids[0],r.seed);
-    assert.equal(r.selected,y.ids.length);
-    assert.equal(r.sha,sha(y.ids));
-    assert.equal(r.member,sha(mask));
-    for(const [key,value] of Object.entries(y.events)) assert.equal(value,r[key],key);
-  }
-  return rows.length;
-}
+// The local deployment provides the protected tensor packets and signed replay rows.
+const path=require('node:path'), fs=require('node:fs'), assert=require('node:assert/strict');
+const {createHash}=require('node:crypto');
+const {load,spec}=require('../model.cjs');
+const sha=a=>createHash('sha256').update(a).digest('hex');
+const root=path.resolve(process.env.SPIKIVE_ROOT||path.resolve(__dirname,'..'),'outputs','spikive-w14-budget');
+const read=p=>JSON.parse(fs.readFileSync(path.join(root,p)));
 (async()=>{
-  const selected=process.argv.slice(2);
-  const scenes=selected.length ? selected : fs.readdirSync(archive)
-    .filter(s=>/^[\w-]+\.json$/.test(s)).map(f=>f.slice(0,-5)).sort();
+  const requested=process.argv.slice(2);
+  const scenes=requested.length?requested:Object.keys(read('catalog.json'));
   let count=0;
-  for(const s of scenes) {
-    count+=await sceneTest(s);
-    global.gc?.();
+  for(const s of scenes){
+    assert.match(s,/^[\w-]+$/);
+    for(const basis of ['w14','clean']){
+      const {predict,packet}=await load(s,basis);
+      const replay=read('play/'+s+'.'+basis+'.matched.json');
+      const jobs=replay.result.filter(x=>x.version===spec.decoder);
+      assert(jobs.length);
+      for(const j of jobs){
+        assert.equal(packet,j.model);
+        const out=predict([{id:j.seed,label:1}]);
+        assert.equal(sha(out.ids),j.sha);
+        assert.equal(out.ids.length,j.count);
+        assert.equal(out.waves.length,j.waves);
+        count++;
+      }
+      const q=[...new Set(jobs.map(x=>x.seed))].slice(0,3).map((id,i)=>({id,label:Number(i!==1)}));
+      assert.equal(sha(predict(q).ids),replay.checks.find(x=>x.mode===spec.decoder).signed);
+      global.gc?.();
+    }
+    console.log(spec.name,s,count);
   }
-  if(!selected.length){assert.equal(scenes.length,28);assert.equal(count,465);}
-  console.log(JSON.stringify({branch:spec.name,scenes:scenes.length,clicks:count,ordered:true,bitmaps:true,events:true}));
-})().catch(e=>{console.error(e);process.exitCode=1;});
+  if(!requested.length)assert.equal(count,465*2);
+})().catch(e=>{console.error(e);process.exitCode=1});
