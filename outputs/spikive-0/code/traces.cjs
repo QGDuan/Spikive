@@ -5,7 +5,7 @@ const _spData = process.env.SPIKIVE_DATA || _spRoot + '/data';
 const fs=require('fs'),P=require('path'),sha=a=>require('crypto').createHash('sha256').update(a).digest('hex'),assert=require('node:assert/strict');
 const N=P.resolve(__dirname,'..'),O=P.dirname(N),E=(_spData+'/spikive-0'),base=O+'/gsn-v33s-release/ray/worker29.js';
 const json=f=>JSON.parse(fs.readFileSync(f)),arm=process.argv[2];
-assert(['U','M'].includes(arm));
+assert.equal(arm,'U');
 function file(p,T,h){
  const b=fs.readFileSync(p);
  if(h)assert.equal(sha(b),h);

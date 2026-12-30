@@ -1,54 +1,61 @@
-# Spikive
+# Spikive · V0.1
 
-一次三维点击选中一组高斯，切换相机后保持同一组成员。项目研究怎样通过高斯之间的连接、接收偏置和离散脉冲，在实例边界停止传播。
+**无掩码主流程。** 从连续特征构造地址和初始突触，用跨视角观测联合更新 W、B。保留原系列的接收和终端结构。
 
-**当前默认仍为 V0.0。** V0.0-WB 平均换角 IoU 最高，但只高 0.54 个百分点，28 个重建里有 15 个下降。V0.1M 的大物召回最高，精细部件和总体 IoU 仍落后于定版。无掩码主线 V0.1 需要继续优化。
+[四版对比](https://github.com/QGDuan/Spikive/tree/main) · [发布时的原理与公式](https://github.com/QGDuan/Spikive/blob/spikive-four-models/versions/README.md) · [该版配置](versions/models.json) · [解码入口](model.cjs) · [FHGS 源码还原](fhgs/README.md)
 
-[四版主流程与公式](versions/README.md) · [效果与消融](docs/evaluation.md) · [逐场景数据](docs/results/scenes_pct.csv) · [复现与 Git 管理](docs/reproduce.md) · [本机工作台](http://127.0.0.1:8793/)
+```mermaid
+flowchart LR
+    A["冻结特征"] --> B["连续特征建图"] --> C["U轨迹与跨视角观测"] --> D["联合优化WB"] --> E["单击脉冲与终端判定"]
+```
 
-## 版本与主流程
+[clean.py](outputs/spikive-0/code/clean.py) · [observe.py](outputs/spikive-0/code/observe.py) · [traces.cjs](outputs/spikive-0/code/traces.cjs) · [joint.py](outputs/spikive-0/code/joint.py)
 
-![从冻结高斯特征到实例成员的四版框架图](docs/framework.svg)
+## 固定点击的历史结果
 
-无后缀版本表示该系列的主流程。代码和结果按[四个固定名称](versions/models.json)登记，同一份工作台负责切换。
+| 换角 mIoU | 原八景 | 扩展二十景 | 大物召回 | 小物 IoU | 罐盖 IoU |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 40.41% | 42.86% | 39.44% | 49.50% | 39.84% | 27.84% |
 
-| 版本 | 角色 | 与主流程的关系 | 主要代码 |
-| --- | --- | --- | --- |
-| **V0.0** | W14 定版 | 离线利用 Mask 形成地址和初始突触，单独学习接收参数 | [地址](outputs/gsn-v14/code/ensembles12.py) · [初始 W](outputs/gsn-v12/code/syn12.py) · [接收参数](outputs/gsn-v14/code/time12.py) |
-| **V0.1** | 无掩码主流程 | 冻结特征独立重建地址和 W，用连续特征目标联合训练 W、B | [建表](outputs/spikive-0/code/clean.py) · [训练 U](outputs/spikive-0/code/joint.py) |
-| **V0.0-WB** | 原带掩码联合版 | 继承 V0.0 初始图，以特征与 Mask 混合监督联合训练 W、B | [脉冲轨迹](outputs/spikive-0/code/traces.cjs) · [训练 M](outputs/spikive-0/code/joint.py) |
-| **V0.1M** | 无地址直连实验 | 初始有效 W、B 为零，仅以 Mask 损失学习连接与接收条件，取消终端补选 | [训练](outputs/spikive-01-direct/code/train.py) · [解码](outputs/spikive-01-direct/code/direct01.js) |
+换角精度与大物体召回均低于定版。无掩码指该阶段的建图和联合损失，输入元数据仍包含固定接收和终端参数。 28 个重建来自 19 个物理来源。共 465 次历史点击和 781 个换角，重建等权。单击产生的三维成员固定，换视角后与同视角 SAM2 掩码对照。参考来自教师预测，罐盖仅覆盖一个物体。
 
-[改名前的源码快照](https://github.com/QGDuan/Spikive/tree/baseline-before-v01m)中，旧 **V0.1-M** 对应现在的 **V0.0-WB**，权重保持不变。现在的 **V0.1M** 用独立权重和独立解码路径。旧记录以场景、教师和完整权重签名识别，不能只凭名称判断。
+[逐景结果](results/scenes_pct.csv) · [分组指标](results/scores_pct.csv) · [解码时间](results/latency_ms.csv) · [四版评估与限制](https://github.com/QGDuan/Spikive/blob/spikive-four-models/docs/evaluation.md)
 
-## 四版效果
+## 检查和回放
 
-固定同一批 SAM2 三维特征、几何和射线。每次三维单击后将同一组成员换角重投影，与对应照片上同像素点选的 SAM2.1 Large 掩码比较。数值为百分比。
-
-| 版本 | 初始视角 IoU | 换角 IoU | 原八景 IoU | 扩展二十景 IoU | 大物召回 | 小物 IoU | 罐盖 IoU |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| V0.0 | 57.33 | 59.06 | **68.59** | 55.25 | 72.57 | **52.11** | **77.77** |
-| V0.1 | 40.92 | 40.41 | 42.86 | 39.44 | 49.50 | 39.84 | 27.84 |
-| V0.0-WB | **57.81** | **59.61** | 66.80 | **56.73** | 75.09 | 51.17 | 31.45 |
-| V0.1M | 53.52 | 54.58 | 57.33 | 53.47 | **84.99** | 48.67 | 51.63 |
-
-**判断依据**
-
-- **原版是否被超越？** V0.0-WB 相对 V0.0 的配对差为 +0.54 个百分点，95% 区间 [−1.07, +3.06]。均值略高，尚无稳定胜出的证据。罐盖只有同一物体的 9 次点击，适合作为部件边界反例。
-- **Mask 损失有用吗？** 固定无掩码初始图与训练轨迹，仅加入 Mask 项，换角 IoU 从 40.41% 提升到 43.70%。V0.1M 的 54.58% 还包含直连结构、训练样本和读出变化。
-- **传播有用吗？** V0.1M 固定权重只保留首拍时为 55.13%，继续局部传播后为 54.58%。召回上升，误选也增加。关闭跨拍记忆后为 54.59%。当前优先检查局部同拍扩张和方向权重饱和。
-
-结果来自 28 个重建、19 个物理来源、465 次历史点击和 781 个换角。教师参考与训练属于同一模型家族。剔除 36 个和训练网格候选源同编号的点后，四版换角 IoU 依次为 58.91%、40.36%、59.37%、53.78%。[查看分组区间、速度和局限](docs/evaluation.md)
-
-## 从哪里开始
-
-- 阅读 [FHGS 改动与还原方式](fhgs/README.md)、[四版训练框架](versions/README.md)和[统一浏览器解码器](outputs/gsn-v01-direct-release/ray/worker29.js)。
-- 使用 [本机工作台](http://127.0.0.1:8793/) 选择 SAM2 和场景，点选后切换版本，再转动相机。[版本路由](outputs/gsn-v01-direct-release/ray/plans30.js)负责检查场景和权重。原八景另外保留其他教师的定版入口。
-- 新检出可直接运行下面的校验。完整训练和网页加载依赖本地场景包。仓库保存研究源代码、测试、流程图和汇总指标，照片、点云、模型、Mask、第三方依赖及机器配置分开管理。
+无需场景数据即可查看模型和检查版本绑定。使用 Python 3.10 和 Node.js 22 验证。
 
 ```bash
+git clone --branch V0.1 --single-branch https://github.com/QGDuan/Spikive.git Spikive-V0.1
+cd Spikive-V0.1
+node model.cjs
 python3 tools/check.py
-node --test tests/worker.test.cjs
-# 已安装 NumPy 和 PyTorch 时可再运行 CPU 单元测试
-python3 tests/test_cell.py
 ```
+
+完整回放另需离线输入。`SPIKIVE_DATA/spikive-0/training/<scene>` 包含 `base.json`、`xyz.f32`、`f.f32`、`adj.u32`。训练好的分支权重从 `SPIKIVE_ROOT/outputs/gsn-v01-direct-release/ray/joint01.js` 和 `joint01/` 读取。`tools/replay.cjs` 还读取 `SPIKIVE_ROOT/outputs/spikive-01-direct/runtime/<scene>.json` 的封存结果，比较物理编号顺序、成员位图、脉冲事件和网络签名。`3352` 是三维高斯编号。
+
+```bash
+export SPIKIVE_ROOT=/path/to/release-root
+export SPIKIVE_DATA=/path/to/Spikive-data
+node model.cjs scan97 3352
+node --expose-gc tools/replay.cjs
+```
+
+[模型入口](model.cjs) 固定加载 `v0.1`。`await require('./model.cjs').load(scene)` 返回的 `net.predict(seed).ids` 是实例成员。分支沿用 [发布版 Worker](outputs/gsn-v01-direct-release/ray/worker29.js) 和共享浏览器框架，SAM2 默认选择本版。完整交互仍需外部场景资源与渲染依赖。
+
+## 训练源码
+
+以下步骤使用独立实验副本。将 `SPIKIVE_ROOT` 设为该副本根目录，`SPIKIVE_PROJECT` 指向还原后的 FHGS，`SPIKIVE_DATA` 指向配套的外部实验数据副本。训练需要 CUDA、PyTorch 及原生依赖。源码仓库排除场景、掩码、模型权重、训练缓存及第三方依赖树。历史建图模块在导入时还会读取 `outputs/gsn-features/plan.json` 相机清单。完整数据布局见[基线复现说明](https://github.com/QGDuan/Spikive/blob/spikive-four-models/docs/reproduce.md)。
+
+先准备 `outputs/spikive-0/inputs/<scene>.json` 中的相机、锚点、行序与签名，以及光学射线和连续特征层。`clean.py` 读取训练相机的连续特征和光学观测，重新生成地址和突触。本分支限定训练模式 `U`，依次记录脉冲轨迹、读取跨角度证据、更新参数并打包。
+
+```bash
+code=outputs/spikive-0/code
+python3 "$code/clean.py"
+node --expose-gc "$code/traces.cjs" U
+python3 "$code/observe.py" U
+python3 "$code/joint.py" U
+python3 "$code/pack.py"
+```
+
+打包使用独立暂存目录中的 `boot33.js` 核验几何，生成当前分支的 `joint01.js` 和分片。

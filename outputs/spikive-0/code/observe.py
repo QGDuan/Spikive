@@ -1,7 +1,7 @@
 """Continuous cross-view training signal for observed send-receive pairs. No masks or prompted answers."""
 from base import *
 branch=sys.argv[1]
-assert branch in ('U','M')
+assert branch == 'U'
 guard(branch)
 import torch as t
 @t.no_grad()

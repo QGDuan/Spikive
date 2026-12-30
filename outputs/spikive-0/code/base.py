@@ -5,7 +5,7 @@ _sp_data = _sp_os.getenv('SPIKIVE_DATA', _sp_root + '/data')
 from pathlib import Path
 import json,os,sys,hashlib,numpy as np,time
 N=Path(__file__).resolve().parents[1]; O=N.parent; D=Path((_sp_data)); E=D/'spikive-0'
-A=O/'gsn-v33s-release/ray'; B=O/'gsn-v14'; S=O/'gsn-v0-1-release/ray'; K=E/'clean'
+A=O/'gsn-v33s-release/ray'; B=O/'gsn-v14'; S=O/'gsn-v01-direct-release/ray'; K=E/'clean'
 def root(s):return D/('gsn-v35/fit' if s.startswith('d_')else 'gsn-v34/full14')
 def raw(s):return E/'training'/s
 def read(p):return json.loads(Path(p).read_bytes())

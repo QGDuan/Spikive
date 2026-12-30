@@ -1,69 +1,76 @@
 #!/usr/bin/env python3
-"""Verify a source checkout without touching deployment, datasets or the network."""
+"""Check one source branch with only Python 3 and Node.js. No scene files required."""
+import csv
+import hashlib
+import json
+import re
+import statistics
+import subprocess
 from pathlib import Path
-import csv, hashlib, json, re, statistics, subprocess, sys
-from urllib.parse import unquote
 
-ROOT=Path(__file__).resolve().parents[1]
-DOC=ROOT/'docs'
-def check(v,ctx):
-    if not v:raise ValueError(str(ctx))
+ROOT = Path(__file__).resolve().parents[1]
+
+
 def rows(name):
-    with (DOC/'results'/name).open(encoding='utf-8') as stream:
-        return list(csv.DictReader(stream))
+    with (ROOT/'results'/name).open(encoding='utf-8') as f:
+        return list(csv.DictReader(f))
+
+
+def check(ok, what):
+    if not ok:
+        raise ValueError(what)
+
 
 def main():
-    subprocess.run([sys.executable,'-B',str(ROOT/'tools/export_history.py')],cwd=ROOT,check=True)
-    reviewed=set()
-    for line in (ROOT/'tools/direct.sha256').read_text().splitlines():
-        sig,p=line.split('  ',1)
-        src=ROOT/p
-        check(src.resolve()==src and ROOT in src.parents and src.is_file() and p not in reviewed,p)
-        check(hashlib.sha256(src.read_bytes()).hexdigest()==sig,p)
-        if src.suffix=='.py':compile(src.read_text(),str(src),'exec')
-        reviewed.add(p)
-    registry=json.loads((ROOT/'versions/models.json').read_text())
-    versions=registry['versions']
-    ids=[x['name'] for x in versions]
-    check(ids==['V0.0','V0.1','V0.0-WB','V0.1M'] and registry['default']==ids[0],ids)
-    web=ROOT/'outputs'/registry['release']/'ray'
-    runtime=(web/'worker29.js').read_text()
-    ui=(web/'plans30.js').read_text()
-    for v in versions:
-        check(v['family'] in ids[:2] and v['main']==(v['name']==v['family']),v)
-        check("'%s':{id:'%s'"%(v['decoder'],v['name']) in ui,v)
-        check(('function '+v['runtime']+'(') in runtime,v)
-        for path in v['source']:check((ROOT/path).is_file(),path)
-    check(not versions[-1]['address'] and not versions[-1]['terminal'],versions[-1])
-    check((ROOT/'outputs/spikive-01-direct/code/direct01.js').read_text() in runtime,'direct worker drift')
-    tests=0
-    for doc in [ROOT/'README.md', ROOT/'versions/README.md',ROOT/'fhgs/README.md',*DOC.glob('*.md')]:
-        for ref in re.findall(r'\]\(([^)]+)\)',doc.read_text()):
-            if ref.startswith(('https://','http://','#')):continue
-            name=unquote(ref.split('#')[0])
-            target=(doc.parent/name).resolve()
-            check(ROOT in target.parents and target.exists(),(doc,name))
-            tests+=1
-    scene=rows('scenes_pct.csv')
-    check(len(scene)==len({v['scene'] for v in scene})==28 and len({v['physical'] for v in scene})==19,'scene count')
-    check(sum(int(r['clicks']) for r in scene)==465 and sum(int(r['views']) for r in scene)==781,'observation count')
-    summary={(r['mode'],r['subset'],r['metric']):r for r in rows('scores_pct.csv')}
-    metrics=[('source','all','iou'),('cross','all','iou'),('cross','original','iou'),('cross','extended','iou'),
-             ('cross','large','recall'),('cross','small','iou'),('cross','cap','iou')]
-    landing=(ROOT/'README.md').read_text()
-    for k in ids:
-        v=statistics.mean(float(x[k]) for x in scene)
-        check(abs(v-float(summary[metrics[1]][k]))<1e-6,k)
-        line='| '+k+' | '+' | '.join(f'{float(summary[q][k]):.2f}' for q in metrics)+' |'
-        check(line in landing.replace('**',''),line)
-        print(k,'cross-view mIoU',round(v,4))
-    for r in rows('paired_pp.csv'):
-        key=(r['mode'],r['subset'],r['metric'])
-        if key not in summary:continue
-        z=summary[key]
-        check(abs(float(z[r['arm']])-float(z[r['baseline']])-float(r['delta_pp']))<1e-6,r)
-    public=json.loads((DOC/'results/audit.json').read_text())
-    check(public['browser']['versions']==ids and public['browser']['membership']==116 and public['browser']['pass'],'browser')
-    check(public['non_seed']==sum(public[k] for k in ['first','local_same','local_cross']),'spike totals')
-    print('Verified',len(reviewed),'current files and',tests,'local doc links.')
-if __name__=='__main__':main()
+    reg = json.loads((ROOT/'versions/models.json').read_text())
+    spec, = reg['versions']
+    name = spec['name']
+    check(name == reg['default'] == 'V0.1', name)
+    check(spec['decoder'] == 'v0.1' and reg['teacher'] == 'SAM2', 'decoder binding')
+    check(json.loads(subprocess.check_output(['node', 'model.cjs'], cwd=ROOT)) == spec, 'CLI binding')
+    for path in spec['source']:
+        src = ROOT/path
+        check(src.is_file(), src)
+        if path.endswith('.py'):
+            compile(src.read_text(), path, 'exec')
+        else:
+            subprocess.run(['node', '--check', path], cwd=ROOT, check=True)
+    if 'fit' in spec:
+        code = ROOT/'outputs/spikive-0/code'
+        arm = spec['fit']
+        check(f"assert variant == '{arm}'" in (code/'joint.py').read_text(), 'joint')
+        check(f"assert branch == '{arm}'" in (code/'observe.py').read_text(), 'observe')
+        check(f"assert.equal(arm,'{arm}')" in (code/'traces.cjs').read_text(), 'trace')
+        check(arm == 'U', arm)
+    ray = ROOT/'outputs'/reg['release']/'ray'
+    check("params.get('mode')||'v0.1'" in (ray/'play29.js').read_text(), 'browser default')
+    check(hashlib.sha256((ray/'worker29.js').read_bytes()).hexdigest() == '8078701b9d1cd137da369875fc6d911da5fbf229920462dce904183459216f28',
+          'worker changed since the four-version release')
+    for path in ('model.cjs', 'tools/replay.cjs', ray/'play29.js', ray/'worker29.js'):
+        subprocess.run(['node', '--check', path], cwd=ROOT, check=True)
+    for name_, digest in re.findall(r'([\w.-]+\.(?:js|css))\?v=([0-9a-f]+)', (ray/'index.html').read_text()):
+        f = ray/name_
+        if f.exists():
+            check(hashlib.sha256(f.read_bytes()).hexdigest().startswith(digest), f)
+    scores = rows('scores_pct.csv')
+    scenes = rows('scenes_pct.csv')
+    check(len(scenes) == len({r['scene'] for r in scenes}) == 28, 'scene count')
+    check(len({r['physical'] for r in scenes}) == 19, 'physical sources')
+    check(set(scenes[0]) == {'scene', 'physical', 'clicks', 'views', name}, 'scene columns')
+    check(set(scores[0]) == {'mode', 'subset', 'metric', 'clicks', 'views', name}, 'score columns')
+    check({r['arm'] for r in rows('latency_ms.csv')} == {name}, 'latency binding')
+    iou, = [r for r in scores if (r['mode'], r['subset'], r['metric']) == ('cross', 'all', 'iou')]
+    for k, expected in (('clicks', 465), ('views', 781)):
+        check(sum(int(row[k]) for row in scenes) == int(iou[k]) == expected, k)
+    value = statistics.mean(float(row[name]) for row in scenes)
+    check(abs(value - float(iou[name])) < 1e-6, 'scene-mean IoU')
+    readme = (ROOT/'README.md').read_text()
+    check(f'{value:.2f}%' in readme, 'README score')
+    for link in re.findall(r'\]\(([^)]+)\)', readme):
+        if not link.startswith('https://'):
+            check((ROOT/link).exists(), link)
+    print(f'{name} / {spec["decoder"]} / {len(scenes)} reconstructions / mIoU {value:.4f}%')
+
+
+if __name__ == '__main__':
+    main()

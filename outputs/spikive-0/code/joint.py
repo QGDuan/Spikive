@@ -1,6 +1,6 @@
 """Joint gradients on production W14 causal prefixes. Only mask runs open target counts."""
 from base import *
-variant=sys.argv[1];assert variant in ('M','U','C')
+variant=sys.argv[1];assert variant == 'U'
 guard(variant)
 import torch as t,gc
 from scipy.optimize import minimize
