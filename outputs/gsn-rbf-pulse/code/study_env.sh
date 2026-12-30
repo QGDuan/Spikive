@@ -1,0 +1,15 @@
+export SPIKIVE_ROOT="${SPIKIVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}"
+export SPIKIVE_PROJECT="${SPIKIVE_PROJECT:-$SPIKIVE_ROOT/fhgs}"
+export SPIKIVE_DATA="${SPIKIVE_DATA:-$SPIKIVE_ROOT/data}"
+export PYTHON="${PYTHON:-python3}"
+# Source this file from bash to use the original workstation's training cache.
+study_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+studio="$study_root/outputs/gsn-rbf-pulse"
+gsn_prev="$study_root/outputs/gsn-interactive"
+export PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=6 MKL_NUM_THREADS=6 OPENBLAS_NUM_THREADS=1
+export MPLCONFIGDIR="$study_root/work/mpl" XDG_CACHE_HOME="$study_root/work/cache"
+export LD_LIBRARY_PATH="$study_root/work/nvlib/lib/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
+export CUDA_CACHE_PATH="$study_root/work/cache/cuda"
+export PATH="$PATH"
+export PYTHONPATH="$studio/code:$study_root/outputs/gsn-synapse/code:$study_root/outputs/gsn-lab/code:$gsn_prev/code:$gsn_prev/code/frozen:$SPIKIVE_PROJECT"
+export py="$(command -v python)" o="$studio"

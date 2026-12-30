@@ -1,0 +1,2437 @@
+diff --git a/config/default.yaml b/config/default.yaml
+index d3b5846..1ccf10a 100644
+--- a/config/default.yaml
++++ b/config/default.yaml
+@@ -157,6 +157,8 @@ gs:
+     opacity_lr: 0.05
+     scaling_lr: 0.005
+     rotation_lr: 0.001
++    snn_sh_weights_lr: 0.0
++    snn_thresholds_lr: 0.0
+ 
+     # 密度控制
+     percent_dense: 0.01
+diff --git a/core/backends/__init__.py b/core/backends/__init__.py
+index 162b44d..34145a6 100644
+--- a/core/backends/__init__.py
++++ b/core/backends/__init__.py
+@@ -5,8 +5,8 @@ from __future__ import annotations
+ from typing import Dict, Type
+ 
+ from core.backends.base import Backend, StreamingBackend
+-from core.backends.colmap import ColmapBackend, ColmapLikeBackend
+-from core.backends.live import DtofPointCloudBackend, FrameQueueBackend, LivoBackend, PoseFreeBackend, SlamBackend
++from core.backends.colmap import ColmapBackend, ColmapLikeBackend, LivoBackend, resolve_livo_workspace
++from core.backends.live import DtofPointCloudBackend, FrameQueueBackend, PoseFreeBackend, SlamBackend
+ 
+ 
+ BACKEND_REGISTRY: Dict[str, Type[Backend]] = {
+@@ -27,7 +27,8 @@ def build_backend(config) -> Backend:
+     configs continue to run without a backend section.
+     """
+ 
+-    backend_name = config.get("backend.type", None)
++    configured_backend = config.get("backend.type", None)
++    backend_name = configured_backend
+     if backend_name is None:
+         scene_mode = config.get("scene.mode", "colmap")
+         if scene_mode == "colmap" and config.colmap_enabled:
+@@ -36,6 +37,11 @@ def build_backend(config) -> Backend:
+             backend_name = "slam"
+         else:
+             backend_name = "colmap_like"
++    elif backend_name == "auto":
++        backend_name = "colmap" if config.colmap_enabled else "colmap_like"
++
++    if configured_backend in (None, "auto", "colmap") and resolve_livo_workspace(config) is not None:
++        backend_name = "livo"
+ 
+     backend_cls = BACKEND_REGISTRY.get(backend_name)
+     if backend_cls is None:
+diff --git a/core/backends/colmap.py b/core/backends/colmap.py
+index 87fc214..7842f35 100644
+--- a/core/backends/colmap.py
++++ b/core/backends/colmap.py
+@@ -1,10 +1,11 @@
+-"""COLMAP and COLMAP-like backend implementations."""
++"""COLMAP, COLMAP-like, and FAST-LIVO2 export backend implementations."""
+ 
+ from __future__ import annotations
+ 
++import json
+ from pathlib import Path
+ 
+-from libs.colmap import ColmapRunner
++from libs.colmap import ColmapRunner, read_extrinsics_binary, read_intrinsics_binary
+ from utils.path import ensure_dir
+ from utils.path import get_image_files
+ from core.backends.base import Backend
+@@ -79,11 +80,13 @@ class ColmapBackend(Backend):
+         return all(path.exists() for path in required) and bool(get_image_files(workspace / "images_undistorted"))
+ 
+     def _features_ready(self, input_dir: Path) -> bool:
+-        image_count = len(get_image_files(input_dir))
+-        if image_count == 0:
++        image_stems = {path.stem for path in get_image_files(input_dir)}
++        if not image_stems:
+             return False
+-        feature_count = len(list(self.config.feature_dir.glob("*.pt"))) if self.config.feature_dir.exists() else 0
+-        return feature_count >= image_count
++        if not self.config.feature_dir.exists():
++            return False
++        feature_stems = {path.stem for path in self.config.feature_dir.glob("*.pt")}
++        return image_stems.issubset(feature_stems)
+ 
+ 
+ class ColmapLikeBackend(Backend):
+@@ -106,3 +109,171 @@ class ColmapLikeBackend(Backend):
+             pointcloud_path=pointcloud_path,
+             source_backend=self.name,
+         )
++
++
++LIVO_META_NAME = "livo_gaussian_init_meta.json"
++LIVO_FORMAT = "fast_livo2_gaussian_neurons_init_v1"
++
++
++def is_livo_workspace(path: str | Path) -> bool:
++    """Return whether a directory looks like a FAST-LIVO2 GaussianNeurons export."""
++
++    root = Path(path).expanduser()
++    if not root.exists() or not root.is_dir():
++        return False
++
++    meta_path = root / LIVO_META_NAME
++    if meta_path.exists():
++        try:
++            with meta_path.open("r", encoding="utf-8") as f:
++                meta = json.load(f)
++            if meta.get("format") == LIVO_FORMAT:
++                return True
++        except (OSError, json.JSONDecodeError):
++            pass
++
++    required = [
++        root / "cameras.bin",
++        root / "images.bin",
++        root / "points3D.bin",
++        root / "images_undistorted",
++        root / "points3d_livo_init.ply",
++    ]
++    return all(path.exists() for path in required) and bool(get_image_files(root / "images_undistorted"))
++
++
++def resolve_livo_workspace(config) -> Path | None:
++    """Find a LIVO export in workspace.root first, then dataset.input_path."""
++
++    candidates = []
++    workspace = getattr(config, "workspace", None)
++    input_path = getattr(config, "input_path", None)
++    if workspace is not None:
++        candidates.append(Path(workspace))
++    if input_path is not None:
++        candidates.append(Path(input_path))
++
++    seen: set[Path] = set()
++    for candidate in candidates:
++        expanded = candidate.expanduser()
++        key = expanded.resolve() if expanded.exists() else expanded
++        if key in seen:
++            continue
++        seen.add(key)
++        if is_livo_workspace(expanded):
++            return expanded
++    return None
++
++
++class LivoBackend(Backend):
++    """FAST-LIVO2 GaussianNeurons export backend.
++
++    The export is already COLMAP-compatible, so this backend only validates the
++    workspace, fills missing feature/fusion products, and hands the standard
++    SceneUpdate to Scene.
++    """
++
++    name = "livo"
++
++    def run(self) -> SceneUpdate:
++        workspace = resolve_livo_workspace(self.config)
++        if workspace is None:
++            workspace = Path(self.config.workspace)
++        workspace = workspace.expanduser()
++        images_dir_name = self.config.get("backend.images_dir", "images_undistorted")
++        images_dir = workspace / images_dir_name
++
++        self._validate_workspace(workspace, images_dir_name)
++        self._print_metadata(workspace)
++
++        print("\n[1/3] LIVO 特征提取")
++        if self.config.overwrite or not self._features_ready(images_dir):
++            extractor = FeatureExtractor.from_config(self.config, input_path=str(images_dir))
++            try:
++                extractor.run()
++            finally:
++                extractor.unload()
++        else:
++            print(f"  跳过：{self.config.feature_dir} 已存在特征且 preprocess.overwrite=false")
++
++        print("\n[2/3] LIVO 特征融合")
++        if self.config.overwrite or not self.config.fusion_output.exists():
++            fusion = FeatureFusion(
++                colmap_dir=str(workspace),
++                feature_dir=str(self.config.feature_dir),
++                output_path=str(self.config.fusion_output),
++                max_rounds=self.config.max_rounds,
++            )
++            try:
++                fusion.run()
++            finally:
++                fusion.cleanup()
++        else:
++            print(f"  跳过：{self.config.fusion_output} 已存在且 preprocess.overwrite=false")
++
++        print("\n[3/3] LIVO 场景加载")
++        return SceneUpdate(
++            colmap_workspace=str(workspace),
++            images_dir=images_dir_name,
++            features_dir=str(self.config.feature_dir),
++            pointcloud_path=str(self.config.fusion_output),
++            source_backend=self.name,
++            metadata={"livo_priors_path": str(workspace / "points3d_livo_init.ply")},
++        )
++
++    def _validate_workspace(self, workspace: Path, images_dir_name: str) -> None:
++        required = [workspace / "cameras.bin", workspace / "images.bin", workspace / "points3D.bin"]
++        missing = [path.name for path in required if not path.exists()]
++        if missing:
++            raise RuntimeError(f"LIVO workspace 缺少 COLMAP 文件: {', '.join(missing)} ({workspace})")
++
++        images_dir = workspace / images_dir_name
++        images = get_image_files(images_dir)
++        if not images:
++            raise RuntimeError(f"LIVO workspace 缺少训练图像: {images_dir}")
++
++        cameras = read_intrinsics_binary(str(workspace / "cameras.bin"))
++        unsupported = sorted({cam.model for cam in cameras.values() if cam.model not in {"PINHOLE", "SIMPLE_PINHOLE"}})
++        if unsupported:
++            raise RuntimeError(f"LIVO workspace 相机模型不支持: {unsupported}; 需要 PINHOLE/SIMPLE_PINHOLE")
++
++        image_records = read_extrinsics_binary(str(workspace / "images.bin"))
++        image_names = {path.name for path in images}
++        missing_images = sorted({Path(image.name).name for image in image_records.values()} - image_names)
++        if missing_images:
++            preview = ", ".join(missing_images[:5])
++            extra = "" if len(missing_images) <= 5 else f" ... (+{len(missing_images) - 5})"
++            raise RuntimeError(f"LIVO images.bin 中图像不在 {images_dir_name}: {preview}{extra}")
++
++        if not (workspace / "points3d_livo_init.ply").exists():
++            print("  警告：未找到 points3d_livo_init.ply，将无法使用 LIVO R/S 初始化先验")
++
++    def _print_metadata(self, workspace: Path) -> None:
++        meta_path = workspace / LIVO_META_NAME
++        if not meta_path.exists():
++            print(f"  LIVO workspace: {workspace}")
++            return
++        try:
++            with meta_path.open("r", encoding="utf-8") as f:
++                meta = json.load(f)
++        except (OSError, json.JSONDecodeError) as exc:
++            print(f"  LIVO metadata 读取失败: {exc}")
++            return
++        counts = meta.get("counts", {}) or {}
++        pinhole = meta.get("pinhole", {}) or {}
++        print(
++            "  LIVO workspace: "
++            f"{workspace} | keyframes={counts.get('keyframes', '?')} "
++            f"points={counts.get('points', '?')} "
++            f"camera={meta.get('colmap_camera_model', '?')} "
++            f"{pinhole.get('width', '?')}x{pinhole.get('height', '?')}"
++        )
++
++    def _features_ready(self, input_dir: Path) -> bool:
++        image_stems = {path.stem for path in get_image_files(input_dir)}
++        if not image_stems:
++            return False
++        if not self.config.feature_dir.exists():
++            return False
++        feature_stems = {path.stem for path in self.config.feature_dir.glob("*.pt")}
++        return image_stems.issubset(feature_stems)
+diff --git a/core/feature.py b/core/feature.py
+index d9cee15..fe34367 100644
+--- a/core/feature.py
++++ b/core/feature.py
+@@ -98,6 +98,17 @@ class FeatureExtractor:
+             "upscale": config.get(f"{module}.upscale", True),
+             "device": config.get(f"{module}.device", "cuda"),
+         }
++        if module in ("sam2", "sam3", "dinov3", "radio", "refined"):
++            from . import gsn_features  # register optional adapters only when requested
++
++            if config.semantic_dim != 32:
++                raise ValueError("FHGS CUDA requires features.semantic_dim=32")
++            feature_config["projection"] = config.get(f"{module}.projection")
++            feature_config["image_scale"] = config.get(f"{module}.image_scale", 1.0)
++        if module == "refined":
++            from .gsn_features import refined  # register after FrozenGrid is available
++
++            feature_config["teacher"] = config.get("refined.teacher", "sam1")
+         extractor_cls = REGISTRY.get(module)
+         if extractor_cls is None:
+             raise ValueError(f"未知特征提取模块: {module}，已注册: {list(REGISTRY.keys())}")
+@@ -148,6 +159,9 @@ class FeatureExtractor:
+             self._visualize(feat, img_path.stem, output_dir)
+ 
+     def _crop_feature(self, feature: torch.Tensor, orig_size) -> torch.Tensor:
++        # Only padded encoders such as the original SAM1 need a crop.
++        if getattr(self.extractor, "valid_grid", False):
++            return feature
+         h, w = orig_size
+         feat_h, feat_w = feature.shape[1], feature.shape[2]
+         target_h = int(feat_h * h / max(h, w))
+diff --git a/core/feature_fusion.py b/core/feature_fusion.py
+index 22e81af..f6f2e4c 100644
+--- a/core/feature_fusion.py
++++ b/core/feature_fusion.py
+@@ -12,6 +12,7 @@ import torch
+ from tqdm import tqdm
+ 
+ from libs.colmap import read_colmap_model, Image, ColCamera
++from pointcloud.ply import fetchPly
+ from utils import deep_cleanup
+ 
+ 
+@@ -28,6 +29,7 @@ class FeatureFusion:
+         self.images: Dict[int, Image] = {}
+         self.points: Dict[int, dict] = {}
+         self.semantic_dim: Optional[int] = None
++        self.livo_priors: Dict[int, dict] = {}
+ 
+         self.stats = {
+             "total": 0, "success": 0, "failed": 0,
+@@ -48,6 +50,7 @@ class FeatureFusion:
+     def _load_data(self) -> None:
+         print("\n[1/4] 加载数据...")
+         self.cameras, self.images, points3d = read_colmap_model(str(self.colmap_dir))
++        self.livo_priors = self._load_livo_priors()
+ 
+         for pid, p in points3d.items():
+             self.points[pid] = {
+@@ -55,10 +58,32 @@ class FeatureFusion:
+                 "image_ids": p.image_ids,
+                 "point2D_idxs": p.point2D_idxs,
+                 "feature": None, "assigned": None, "tried": set(),
++                "livo": self.livo_priors.get(pid),
+             }
+ 
+         self.stats["total"] = len(self.points)
+         print(f"  点: {len(self.points)}, 图像: {len(self.images)}")
++        if self.livo_priors:
++            print(f"  LIVO R/S priors: {len(self.livo_priors)}")
++
++    def _load_livo_priors(self) -> Dict[int, dict]:
++        path = self.colmap_dir / "points3d_livo_init.ply"
++        if not path.exists():
++            return {}
++        pcd = fetchPly(str(path), semantic_dim=0, use_livo_priors=True)
++        priors: Dict[int, dict] = {}
++        for idx in range(len(pcd.points)):
++            pid = idx + 1
++            priors[pid] = {
++                "normal": pcd.normals[idx],
++                "scale": pcd.livo_scales[idx] if pcd.livo_scales is not None else None,
++                "rotation": pcd.livo_rotations[idx] if pcd.livo_rotations is not None else None,
++                "scale_2": pcd.livo_scale_2[idx, 0] if pcd.livo_scale_2 is not None else None,
++                "covariance": pcd.livo_covariances[idx] if pcd.livo_covariances is not None else None,
++                "confidence": pcd.livo_confidences[idx] if pcd.livo_confidences is not None else None,
++                "source_flags": pcd.livo_source_flags[idx] if pcd.livo_source_flags is not None else None,
++            }
++        return priors
+ 
+     def _assign_images(self) -> None:
+         print("\n[2/4] 分配图像...")
+@@ -233,15 +258,29 @@ class FeatureFusion:
+     def _write_ply_header(self, f, num_points: int) -> None:
+         """统一 PLY header 构造。"""
+         dim = self.semantic_dim or 0
++        include_livo = self._has_livo_priors()
+         f.write("ply\nformat ascii 1.0\n")
+         f.write(f"element vertex {num_points}\n")
+         f.write("property float x\nproperty float y\nproperty float z\n")
+         f.write("property float nx\nproperty float ny\nproperty float nz\n")
+         f.write("property uchar red\nproperty uchar green\nproperty uchar blue\n")
++        if include_livo:
++            f.write("property float scale_0\nproperty float scale_1\nproperty float scale_2\n")
++            f.write("property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n")
++            for r in range(3):
++                for c in range(3):
++                    f.write(f"property float cov_{r}{c}\n")
++            f.write("property float normal_confidence\n")
++            f.write("property float geometry_confidence\n")
++            f.write("property float track_confidence\n")
++            f.write("property uint source_flags\n")
+         for i in range(dim):
+             f.write(f"property float semantic_{i}\n")
+         f.write("end_header\n")
+ 
++    def _has_livo_priors(self) -> bool:
++        return any(p.get("livo") is not None for p in self.points.values())
++
+     def _save_results(self) -> None:
+         print("\n[4/4] 保存结果...")
+         self.output_path.parent.mkdir(parents=True, exist_ok=True)
+@@ -257,7 +296,8 @@ class FeatureFusion:
+                 x, y, z = p["xyz"]
+                 r, g, b = p["rgb"]
+                 feats = " ".join(f"{v:.6f}" for v in p["feature"])
+-                f.write(f"{x:.6f} {y:.6f} {z:.6f} 0.0 0.0 0.0 {int(r)} {int(g)} {int(b)} {feats}\n")
++                livo = self._format_livo_prior(p)
++                f.write(f"{x:.6f} {y:.6f} {z:.6f} {self._format_normal(p)} {int(r)} {int(g)} {int(b)}{livo} {feats}\n")
+         print(f"  原始: {self.output_path}")
+         print(f"  点数: {len(points)}, 特征维度: {dim}")
+ 
+@@ -277,9 +317,47 @@ class FeatureFusion:
+                 x, y, z = p["xyz"]
+                 r, g, b = colors[i, :3]
+                 feats = " ".join(f"{v:.6f}" for v in p["feature"])
+-                f.write(f"{x:.6f} {y:.6f} {z:.6f} 0.0 0.0 0.0 {r} {g} {b} {feats}\n")
++                livo = self._format_livo_prior(p)
++                f.write(f"{x:.6f} {y:.6f} {z:.6f} {self._format_normal(p)} {r} {g} {b}{livo} {feats}\n")
+         print(f"  彩色: {output_path}")
+ 
++    def _format_normal(self, p: dict) -> str:
++        livo = p.get("livo")
++        normal = livo.get("normal") if livo else None
++        if normal is None:
++            normal = (0.0, 0.0, 0.0)
++        return " ".join(f"{float(v):.6f}" for v in normal)
++
++    def _format_livo_prior(self, p: dict) -> str:
++        if not self.livo_priors:
++            return ""
++        livo = p.get("livo") or {}
++        scale = livo.get("scale")
++        rotation = livo.get("rotation")
++        cov = livo.get("covariance")
++        confidence = livo.get("confidence")
++        scale_2 = livo.get("scale_2")
++        source_flags = livo.get("source_flags")
++        if scale is None:
++            scale = np.array([0.01, 0.01], dtype=np.float32)
++        if rotation is None:
++            rotation = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
++        if cov is None:
++            cov = np.eye(3, dtype=np.float32) * 1e-4
++        if confidence is None:
++            confidence = np.zeros((3,), dtype=np.float32)
++        if scale_2 is None:
++            scale_2 = 0.01
++        if source_flags is None:
++            source_flags = 0
++        values = [
++            float(scale[0]), float(scale[1]), float(scale_2),
++            float(rotation[0]), float(rotation[1]), float(rotation[2]), float(rotation[3]),
++            *[float(v) for v in np.asarray(cov).reshape(-1)],
++            float(confidence[0]), float(confidence[1]), float(confidence[2]),
++        ]
++        return " " + " ".join(f"{v:.6f}" for v in values) + f" {int(source_flags)}"
++
+     def _print_stats(self) -> None:
+         print("\n" + "=" * 60)
+         print("Feature Fusion 统计")
+diff --git a/core/gaussian_initializer.py b/core/gaussian_initializer.py
+index c391351..b55f194 100644
+--- a/core/gaussian_initializer.py
++++ b/core/gaussian_initializer.py
+@@ -18,8 +18,8 @@ class GaussianInitializer:
+     def __init__(self, semantic_dim: int):
+         self.semantic_dim = semantic_dim
+ 
+-    def from_ply(self, ply_path: str) -> BasicPointCloud:
+-        return fetchPly(ply_path, semantic_dim=self.semantic_dim)
++    def from_ply(self, ply_path: str, use_livo_priors: bool = False) -> BasicPointCloud:
++        return fetchPly(ply_path, semantic_dim=self.semantic_dim, use_livo_priors=use_livo_priors)
+ 
+     def from_packet(self, packet: PointCloudPacket) -> BasicPointCloud:
+         packet = packet.with_default_channels(self.semantic_dim)
+diff --git a/core/model.py b/core/model.py
+index 9b8159f..d1e416d 100644
+--- a/core/model.py
++++ b/core/model.py
+@@ -16,6 +16,8 @@ from utils.training import get_expon_lr_func
+ from utils.path import ensure_dir
+ from utils.config import get_device
+ 
++SNN_SH_WEIGHT_DIM = 16
++
+ 
+ class GaussianModel(nn.Module):
+     """3D Gaussian 模型。
+@@ -65,6 +67,8 @@ class GaussianModel(nn.Module):
+         self._scaling = nn.Parameter(torch.empty(0, 2, device=self.device))
+         self._rotation = nn.Parameter(torch.empty(0, 4, device=self.device))
+         self._opacity = nn.Parameter(torch.empty(0, 1, device=self.device))
++        self._snn_sh_weights = nn.Parameter(torch.empty(0, SNN_SH_WEIGHT_DIM, device=self.device))
++        self._snn_thresholds = nn.Parameter(torch.empty(0, 1, device=self.device))
+ 
+         # 语义特征 buffer
+         self.register_buffer('_semantic', torch.empty(0, semantic_dim, device=self.device))
+@@ -78,6 +82,10 @@ class GaussianModel(nn.Module):
+         self.optimizer = None
+         self.spatial_lr_scale = 0.0
+         self.percent_dense = 0.0
++        self.livo_scale_2 = None
++        self.livo_covariances = None
++        self.livo_confidences = None
++        self.livo_source_flags = None
+ 
+     def init_from_pointcloud(self, pcd: BasicPointCloud) -> None:
+         """从点云填充模型。只能在空模型上调用一次。
+@@ -106,8 +114,8 @@ class GaussianModel(nn.Module):
+         else:
+             dist2 = torch.ones((n,), device=self.device) * 0.01
+ 
+-        scales = torch.log(torch.sqrt(dist2))[..., None].repeat(1, 2)
+-        rots = torch.rand((n, 4), device=self.device)
++        scales = self._initial_scales(pcd, torch.sqrt(dist2))
++        rots = self._initial_rotations(pcd, n)
+         opacities = inverse_sigmoid(0.1 * torch.ones((n, 1), device=self.device))
+ 
+         # 替换参数
+@@ -117,7 +125,6 @@ class GaussianModel(nn.Module):
+         self._scaling = nn.Parameter(scales)
+         self._rotation = nn.Parameter(rots)
+         self._opacity = nn.Parameter(opacities)
+-
+         # 语义特征
+         if pcd.semantics is None:
+             semantics = torch.zeros((n, self.semantic_dim), dtype=torch.float32, device=self.device)
+@@ -126,6 +133,8 @@ class GaussianModel(nn.Module):
+             if semantics.shape[1] != self.semantic_dim:
+                 raise ValueError(f"语义维度不匹配: got {semantics.shape[1]}, expected {self.semantic_dim}")
+         self._semantic = semantics
++        self._init_snn_from_pointcloud(pcd, n)
++        self._init_livo_metadata(pcd, n)
+ 
+         # 密度化统计
+         self.max_radii2D = torch.zeros(n, device=self.device)
+@@ -141,10 +150,10 @@ class GaussianModel(nn.Module):
+         return model
+ 
+     @classmethod
+-    def from_ply(cls, ply_path: str, sh_degree: int = 3, semantic_dim: int = 32):
++    def from_ply(cls, ply_path: str, sh_degree: int = 3, semantic_dim: int = 32, use_livo_priors: bool = False):
+         """从 PLY 文件加载（工厂方法）。"""
+         from pointcloud.ply import fetchPly
+-        pcd = fetchPly(ply_path, semantic_dim)
++        pcd = fetchPly(ply_path, semantic_dim, use_livo_priors=use_livo_priors)
+         return cls.from_pointcloud(pcd, sh_degree)
+ 
+     @property
+@@ -177,6 +186,100 @@ class GaussianModel(nn.Module):
+     def get_semantic(self):
+         return self._semantic
+ 
++    @property
++    def get_snn_sh_weights(self):
++        return self._snn_sh_weights
++
++    @property
++    def get_snn_thresholds(self):
++        return self._snn_thresholds
++
++    def _init_snn_sh_weights(self, n: int):
++        return torch.zeros((n, SNN_SH_WEIGHT_DIM), dtype=torch.float32, device=self.device)
++
++    def _init_snn_thresholds(self, n: int):
++        return torch.zeros((n, 1), dtype=torch.float32, device=self.device)
++
++    def _init_snn_from_pointcloud(self, pcd: BasicPointCloud, n: int) -> None:
++        snn_sh_weights = getattr(pcd, "snn_sh_weights", None)
++        snn_thresholds = getattr(pcd, "snn_thresholds", None)
++
++        if snn_sh_weights is None:
++            self._snn_sh_weights = nn.Parameter(self._init_snn_sh_weights(n))
++        else:
++            weights = torch.from_numpy(np.asarray(snn_sh_weights)).float().to(self.device)
++            if weights.shape != (n, SNN_SH_WEIGHT_DIM):
++                raise ValueError(f"SNN B 维度不匹配: got {tuple(weights.shape)}, expected {(n, SNN_SH_WEIGHT_DIM)}")
++            self._snn_sh_weights = nn.Parameter(weights)
++
++        if snn_thresholds is None:
++            self._snn_thresholds = nn.Parameter(self._init_snn_thresholds(n))
++        else:
++            thresholds = torch.from_numpy(np.asarray(snn_thresholds)).float().to(self.device)
++            if thresholds.ndim == 1:
++                thresholds = thresholds[:, None]
++            if thresholds.shape != (n, 1):
++                raise ValueError(f"SNN V 维度不匹配: got {tuple(thresholds.shape)}, expected {(n, 1)}")
++            self._snn_thresholds = nn.Parameter(thresholds)
++
++    def _initial_scales(self, pcd: BasicPointCloud, default_scale: torch.Tensor) -> torch.Tensor:
++        livo_scales = getattr(pcd, "livo_scales", None)
++        if livo_scales is None:
++            return torch.log(default_scale)[..., None].repeat(1, 2)
++        scales = torch.from_numpy(np.ascontiguousarray(livo_scales)).float().to(self.device)
++        if scales.ndim != 2 or scales.shape[1] < 2 or scales.shape[0] != len(pcd.points):
++            raise ValueError(f"LIVO scale 维度不匹配: got {tuple(scales.shape)}, expected {(len(pcd.points), 2)}")
++        scales = torch.clamp(scales[:, :2], min=1e-6)
++        return self.scaling_inverse_activation(scales)
++
++    def _initial_rotations(self, pcd: BasicPointCloud, n: int) -> torch.Tensor:
++        livo_rotations = getattr(pcd, "livo_rotations", None)
++        if livo_rotations is None:
++            return torch.rand((n, 4), device=self.device)
++        rotations = torch.from_numpy(np.ascontiguousarray(livo_rotations)).float().to(self.device)
++        if rotations.shape != (n, 4):
++            raise ValueError(f"LIVO rotation 维度不匹配: got {tuple(rotations.shape)}, expected {(n, 4)}")
++        return torch.nn.functional.normalize(rotations, dim=1)
++
++    def _init_livo_metadata(self, pcd: BasicPointCloud, n: int) -> None:
++        self.livo_scale_2 = self._optional_livo_tensor(getattr(pcd, "livo_scale_2", None), n)
++        self.livo_covariances = self._optional_livo_tensor(getattr(pcd, "livo_covariances", None), n)
++        self.livo_confidences = self._optional_livo_tensor(getattr(pcd, "livo_confidences", None), n)
++        flags = getattr(pcd, "livo_source_flags", None)
++        self.livo_source_flags = None if flags is None else torch.from_numpy(np.ascontiguousarray(flags).astype(np.int64)).to(self.device)
++        if self.livo_source_flags is not None and self.livo_source_flags.shape != (n,):
++            raise ValueError(f"LIVO source_flags 维度不匹配: got {tuple(self.livo_source_flags.shape)}, expected {(n,)}")
++
++    def _optional_livo_tensor(self, value, n: int):
++        if value is None:
++            return None
++        tensor = torch.from_numpy(np.ascontiguousarray(value)).float().to(self.device)
++        if tensor.shape[0] != n:
++            raise ValueError(f"LIVO metadata 点数不匹配: got {tensor.shape[0]}, expected {n}")
++        return tensor
++
++    def _prune_livo_metadata(self, mask) -> None:
++        if self.livo_scale_2 is not None:
++            self.livo_scale_2 = self.livo_scale_2[mask]
++        if self.livo_covariances is not None:
++            self.livo_covariances = self.livo_covariances[mask]
++        if self.livo_confidences is not None:
++            self.livo_confidences = self.livo_confidences[mask]
++        if self.livo_source_flags is not None:
++            self.livo_source_flags = self.livo_source_flags[mask]
++
++    def _extend_livo_metadata(self, source_mask=None, repeat: int = 1, count: int = 0) -> None:
++        for name in ("livo_scale_2", "livo_covariances", "livo_confidences", "livo_source_flags"):
++            value = getattr(self, name)
++            if value is None:
++                continue
++            if source_mask is None:
++                shape = (count, *value.shape[1:])
++                extension = torch.zeros(shape, dtype=value.dtype, device=value.device)
++            else:
++                extension = value[source_mask].repeat((repeat,) + (1,) * (value.ndim - 1))
++            setattr(self, name, torch.cat([value, extension], dim=0))
++
+     def get_covariance(self, scaling_modifier=1):
+         return self.covariance_activation(self.get_xyz, self.get_scaling, scaling_modifier, self._rotation)
+ 
+@@ -206,6 +309,8 @@ class GaussianModel(nn.Module):
+             {'params': [self._opacity], 'lr': _get("opacity_lr", 0.05), "name": "opacity"},
+             {'params': [self._scaling], 'lr': _get("scaling_lr", 0.005), "name": "scaling"},
+             {'params': [self._rotation], 'lr': _get("rotation_lr", 0.001), "name": "rotation"},
++            {'params': [self._snn_sh_weights], 'lr': _get("snn_sh_weights_lr", 0.0), "name": "snn_sh_weights"},
++            {'params': [self._snn_thresholds], 'lr': _get("snn_thresholds_lr", 0.0), "name": "snn_thresholds"},
+         ]
+ 
+         self.optimizer = torch.optim.Adam(l, lr=0.0, eps=1e-15)
+@@ -236,6 +341,9 @@ class GaussianModel(nn.Module):
+             l.append('rot_{}'.format(i))
+         for i in range(self._semantic.shape[1]):
+             l.append('semantic_{}'.format(i))
++        for i in range(self._snn_sh_weights.shape[1]):
++            l.append('snn_sh_weight_{}'.format(i))
++        l.append('snn_threshold')
+         return l
+ 
+     def _prepare_ply_data(self, f_dc_override=None):
+@@ -249,16 +357,18 @@ class GaussianModel(nn.Module):
+         scale = self._scaling.detach().cpu().numpy()
+         rotation = self._rotation.detach().cpu().numpy()
+         semantic = self._semantic.detach().cpu().numpy()
+-        return xyz, normals, f_dc, f_rest, opacities, scale, rotation, semantic
++        snn_sh_weights = self._snn_sh_weights.detach().cpu().numpy()
++        snn_thresholds = self._snn_thresholds.detach().cpu().numpy()
++        return xyz, normals, f_dc, f_rest, opacities, scale, rotation, semantic, snn_sh_weights, snn_thresholds
+ 
+     def save_ply(self, path):
+         """保存 Gaussian PLY。"""
+         ensure_dir(os.path.dirname(path))
+-        xyz, normals, f_dc, f_rest, opacities, scale, rotation, semantic = self._prepare_ply_data()
++        xyz, normals, f_dc, f_rest, opacities, scale, rotation, semantic, snn_sh_weights, snn_thresholds = self._prepare_ply_data()
+ 
+         dtype_full = [(attribute, 'f4') for attribute in self.construct_list_of_attributes()]
+         elements = np.empty(xyz.shape[0], dtype=dtype_full)
+-        attributes = np.concatenate((xyz, normals, f_dc, f_rest, opacities, scale, rotation, semantic), axis=1)
++        attributes = np.concatenate((xyz, normals, f_dc, f_rest, opacities, scale, rotation, semantic, snn_sh_weights, snn_thresholds), axis=1)
+         elements[:] = list(map(tuple, attributes))
+         el = PlyElement.describe(elements, 'vertex')
+         PlyData([el]).write(path)
+@@ -266,7 +376,7 @@ class GaussianModel(nn.Module):
+     def save_ply_semantic(self, path):
+         """保存语义特征可视化的 PLY。"""
+         ensure_dir(os.path.dirname(path))
+-        xyz, normals, _, f_rest, opacities, scale, rotation, semantic = self._prepare_ply_data()
++        xyz, normals, _, f_rest, opacities, scale, rotation, semantic, snn_sh_weights, snn_thresholds = self._prepare_ply_data()
+ 
+         # 归一化 semantic
+         min_val = np.min(semantic, axis=0)
+@@ -277,7 +387,7 @@ class GaussianModel(nn.Module):
+ 
+         dtype_full = [(attribute, 'f4') for attribute in self.construct_list_of_attributes()]
+         elements = np.empty(xyz.shape[0], dtype=dtype_full)
+-        attributes = np.concatenate((xyz, normals, f_dc, f_rest, opacities, scale, rotation, semantic), axis=1)
++        attributes = np.concatenate((xyz, normals, f_dc, f_rest, opacities, scale, rotation, semantic, snn_sh_weights, snn_thresholds), axis=1)
+         elements[:] = list(map(tuple, attributes))
+         el = PlyElement.describe(elements, 'vertex')
+         PlyData([el]).write(path)
+@@ -327,6 +437,9 @@ class GaussianModel(nn.Module):
+         self._opacity = optimizable_tensors["opacity"]
+         self._scaling = optimizable_tensors["scaling"]
+         self._rotation = optimizable_tensors["rotation"]
++        self._snn_sh_weights = optimizable_tensors["snn_sh_weights"]
++        self._snn_thresholds = optimizable_tensors["snn_thresholds"]
++        self._prune_livo_metadata(valid_points_mask)
+         self.xyz_gradient_accum = self.xyz_gradient_accum[valid_points_mask]
+         self.denom = self.denom[valid_points_mask]
+         self.max_radii2D = self.max_radii2D[valid_points_mask]
+@@ -349,9 +462,25 @@ class GaussianModel(nn.Module):
+                 optimizable_tensors[group["name"]] = group["params"][0]
+         return optimizable_tensors
+ 
+-    def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_semantic):
++    def densification_postfix(
++        self,
++        new_xyz,
++        new_features_dc,
++        new_features_rest,
++        new_opacities,
++        new_scaling,
++        new_rotation,
++        new_semantic,
++        new_snn_sh_weights=None,
++        new_snn_thresholds=None,
++    ):
++        if new_snn_sh_weights is None:
++            new_snn_sh_weights = self._init_snn_sh_weights(new_xyz.shape[0])
++        if new_snn_thresholds is None:
++            new_snn_thresholds = self._init_snn_thresholds(new_xyz.shape[0])
+         d = {"xyz": new_xyz, "f_dc": new_features_dc, "f_rest": new_features_rest,
+-             "opacity": new_opacities, "scaling": new_scaling, "rotation": new_rotation}
++             "opacity": new_opacities, "scaling": new_scaling, "rotation": new_rotation,
++             "snn_sh_weights": new_snn_sh_weights, "snn_thresholds": new_snn_thresholds}
+ 
+         if self.optimizer is not None:
+             optimizable_tensors = self.cat_tensors_to_optimizer(d)
+@@ -361,6 +490,8 @@ class GaussianModel(nn.Module):
+             self._opacity = optimizable_tensors["opacity"]
+             self._scaling = optimizable_tensors["scaling"]
+             self._rotation = optimizable_tensors["rotation"]
++            self._snn_sh_weights = optimizable_tensors["snn_sh_weights"]
++            self._snn_thresholds = optimizable_tensors["snn_thresholds"]
+         else:
+             # optimizer 未设置时直接拼接参数
+             self._xyz = nn.Parameter(torch.cat([self._xyz, new_xyz], dim=0))
+@@ -369,6 +500,8 @@ class GaussianModel(nn.Module):
+             self._opacity = nn.Parameter(torch.cat([self._opacity, new_opacities], dim=0))
+             self._scaling = nn.Parameter(torch.cat([self._scaling, new_scaling], dim=0))
+             self._rotation = nn.Parameter(torch.cat([self._rotation, new_rotation], dim=0))
++            self._snn_sh_weights = nn.Parameter(torch.cat([self._snn_sh_weights, new_snn_sh_weights], dim=0))
++            self._snn_thresholds = nn.Parameter(torch.cat([self._snn_thresholds, new_snn_thresholds], dim=0))
+ 
+         self._semantic = torch.cat([self._semantic, new_semantic], dim=0)
+         n = self.num_points
+@@ -395,7 +528,13 @@ class GaussianModel(nn.Module):
+         new_features_rest = self._features_rest[selected_pts_mask].repeat(N, 1, 1)
+         new_opacity = self._opacity[selected_pts_mask].repeat(N, 1)
+         new_semantic = self._semantic[selected_pts_mask].repeat(N, 1)
+-        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation, new_semantic)
++        new_snn_sh_weights = self._snn_sh_weights[selected_pts_mask].repeat(N, 1)
++        new_snn_thresholds = self._snn_thresholds[selected_pts_mask].repeat(N, 1)
++        self._extend_livo_metadata(source_mask=selected_pts_mask, repeat=N)
++        self.densification_postfix(
++            new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation, new_semantic,
++            new_snn_sh_weights, new_snn_thresholds,
++        )
+         prune_filter = torch.cat((selected_pts_mask, torch.zeros(N * selected_pts_mask.sum(), device=self.device, dtype=bool)))
+         self.prune_points(prune_filter)
+ 
+@@ -410,7 +549,13 @@ class GaussianModel(nn.Module):
+         new_scaling = self._scaling[selected_pts_mask]
+         new_rotation = self._rotation[selected_pts_mask]
+         new_semantic = self._semantic[selected_pts_mask]
+-        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_semantic)
++        new_snn_sh_weights = self._snn_sh_weights[selected_pts_mask]
++        new_snn_thresholds = self._snn_thresholds[selected_pts_mask]
++        self._extend_livo_metadata(source_mask=selected_pts_mask)
++        self.densification_postfix(
++            new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_semantic,
++            new_snn_sh_weights, new_snn_thresholds,
++        )
+ 
+     def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size):
+         grads = self.xyz_gradient_accum / self.denom
+@@ -453,8 +598,14 @@ class GaussianModel(nn.Module):
+         opacities = inverse_sigmoid(0.1 * torch.ones((n, 1), device=self.device))
+         scales = torch.zeros((n, 2), device=self.device)
+         rotations = torch.rand((n, 4), device=self.device)
++        snn_sh_weights = self._init_snn_sh_weights(n)
++        snn_thresholds = self._init_snn_thresholds(n)
+ 
+-        self.densification_postfix(xyz, features_dc, features_rest, opacities, scales, rotations, semantics)
++        self._extend_livo_metadata(count=n)
++        self.densification_postfix(
++            xyz, features_dc, features_rest, opacities, scales, rotations, semantics,
++            snn_sh_weights, snn_thresholds,
++        )
+ 
+     def update_semantics(self, indices, new_semantics):
+         """SLAM: 更新指定点的语义特征。"""
+diff --git a/core/renderer.py b/core/renderer.py
+index 00ac1c8..72ab0f0 100644
+--- a/core/renderer.py
++++ b/core/renderer.py
+@@ -5,6 +5,16 @@
+ 
+ import torch
+ import math
++import sys
++from pathlib import Path
++
++_LOCAL_RASTERIZER = Path(__file__).resolve().parents[1] / "libs" / "non_diff_mechanism"
++_LOCAL_RASTERIZER_PKG = _LOCAL_RASTERIZER / "non_diff_mechanism"
++if _LOCAL_RASTERIZER_PKG.exists() and any(_LOCAL_RASTERIZER_PKG.glob("_C*.so")):
++    local_rasterizer_path = str(_LOCAL_RASTERIZER)
++    if local_rasterizer_path not in sys.path:
++        sys.path.insert(0, local_rasterizer_path)
++
+ from non_diff_mechanism import GaussianRasterizationSettings, GaussianRasterizer
+ from core.model import GaussianModel
+ from utils.math import eval_sh, ndc_to_pixel_matrix, depth_to_normal
+@@ -78,11 +88,14 @@ def render(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor, sc
+     else:
+         colors_precomp = override_color
+     semantic_feature = pc.get_semantic
++    snn_sh_weights = pc.get_snn_sh_weights
++    snn_thresholds = pc.get_snn_thresholds
+ 
+     rendered_image, radii, allmap = rasterizer(
+         means3D=means3D, means2D=means2D, shs=shs, colors_precomp=colors_precomp,
+         semantic_feature=semantic_feature, opacities=opacity, scales=scales,
+         rotations=rotations, cov3D_precomp=cov3D_precomp,
++        snn_sh_weights=snn_sh_weights, snn_thresholds=snn_thresholds,
+     )
+ 
+     rets = {"render": rendered_image,
+@@ -100,7 +113,7 @@ def render(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor, sc
+     render_depth_expected = (render_depth_expected / render_alpha)
+     render_depth_expected = torch.nan_to_num(render_depth_expected, 0, 0)
+     render_dist = allmap[6:7]
+-    render_f_dist = allmap[8:9]
++    render_f_dist = allmap[7:8]  # F_DISTORTION_OFFSET (8 is the accumulated optical weight)
+     render_fgt_dist = allmap[9:10]
+ 
+     surf_depth = render_depth_expected * (1 - pipe.depth_ratio) + (pipe.depth_ratio) * render_depth_median
+diff --git a/core/scene.py b/core/scene.py
+index 2ed0b59..93ea635 100644
+--- a/core/scene.py
++++ b/core/scene.py
+@@ -77,6 +77,7 @@ class Scene:
+                 images_dir=update.images_dir or "images_undistorted",
+                 semantic_dim=self.config.semantic_dim,
+                 eval_mode=self.config.get("gs.model.eval", False),
++                autoload_pointcloud=update.source_backend != "livo",
+             )
+             images_dir = Path(update.colmap_workspace) / (update.images_dir or "images_undistorted")
+             self.load_images(str(images_dir))
+@@ -93,7 +94,10 @@ class Scene:
+             self.updater.initialize_or_add_pointcloud(update.pointcloud)
+ 
+         if update.pointcloud_path is not None:
+-            self.load_pointcloud(update.pointcloud_path)
++            self.load_pointcloud(
++                update.pointcloud_path,
++                use_livo_priors=update.source_backend == "livo",
++            )
+ 
+     def add_camera_packet(self, packet: CameraPacket) -> int:
+         uid = packet.uid if packet.uid is not None else self.cameras.num_total
+@@ -164,7 +168,8 @@ class Scene:
+     # ===== COLMAP 批量加载 =====
+ 
+     def load_colmap(self, source_path: str, images_dir: str = "images_undistorted",
+-                    semantic_dim: int = 32, eval_mode: bool = False, llffhold: int = 8) -> None:
++                    semantic_dim: int = 32, eval_mode: bool = False, llffhold: int = 8,
++                    autoload_pointcloud: bool = True) -> None:
+         """读取 COLMAP 重建结果。
+ 
+         1. 注册所有相机（只注册 pose，不加载 image/semantic）
+@@ -250,9 +255,10 @@ class Scene:
+         print(f"  相机注册: {n_train} train, {n_test} test")
+ 
+         # 尝试加载点云（如果已存在）
+-        self.load_pointcloud(str(source / "points3d_with_features.ply"))
++        if autoload_pointcloud:
++            self.load_pointcloud(str(source / "points3d_with_features.ply"))
+ 
+-    def load_pointcloud(self, ply_path: str, semantic_dim: int = None) -> bool:
++    def load_pointcloud(self, ply_path: str, semantic_dim: int = None, use_livo_priors: bool = False) -> bool:
+         """加载融合后的点云到 GaussianModel。
+ 
+         Args:
+@@ -274,7 +280,7 @@ class Scene:
+             return True
+ 
+         dim = semantic_dim or self.config.semantic_dim
+-        pcd = fetchPly(str(ply), semantic_dim=dim)
++        pcd = fetchPly(str(ply), semantic_dim=dim, use_livo_priors=use_livo_priors)
+         self.gaussians.init_from_pointcloud(pcd)
+         print(f"  点云加载: {self.gaussians.num_points} 点")
+         return True
+diff --git a/core/viewer/adapters.py b/core/viewer/adapters.py
+index c3b63ab..ac10429 100644
+--- a/core/viewer/adapters.py
++++ b/core/viewer/adapters.py
+@@ -23,6 +23,8 @@ class GaussianViewerPayload:
+     indices: np.ndarray
+     rgb_colors: np.ndarray | None = None
+     semantic_features: np.ndarray | None = None
++    livo_source_flags: np.ndarray | None = None
++    livo_confidences: np.ndarray | None = None
+ 
+ 
+ def pack_viser_gaussian_buffer(
+@@ -179,6 +181,8 @@ class GaussianViewerAdapter:
+             indices=indices.cpu().numpy().astype(np.int64),
+             rgb_colors=rgb_colors.cpu().numpy().astype(np.float32) if rgb_colors is not None and self.include_color_sources else None,
+             semantic_features=semantic_features.cpu().numpy().astype(np.float32) if semantic_features is not None and self.include_color_sources else None,
++            livo_source_flags=self._livo_source_flags(gaussians, indices),
++            livo_confidences=self._livo_confidences(gaussians, indices),
+         )
+ 
+     def _sample_indices(self, gaussians) -> torch.Tensor:
+@@ -220,3 +224,46 @@ class GaussianViewerAdapter:
+         rotation = build_rotation(gaussians._rotation.detach()[indices]).to(device=scale3.device, dtype=scale3.dtype)
+         scale_matrix = torch.diag_embed(scale3 * scale3)
+         return rotation @ scale_matrix @ rotation.transpose(1, 2)
++
++    def _livo_source_flags(self, gaussians, indices: torch.Tensor) -> np.ndarray | None:
++        flags = getattr(gaussians, "livo_source_flags", None)
++        if flags is None:
++            return None
++        return flags.detach()[indices].cpu().numpy().astype(np.int64)
++
++    def _livo_confidences(self, gaussians, indices: torch.Tensor) -> np.ndarray | None:
++        confidences = getattr(gaussians, "livo_confidences", None)
++        if confidences is None:
++            return None
++        return confidences.detach()[indices].cpu().numpy().astype(np.float32)
++
++
++def map_livo_source_colors(source_flags: np.ndarray | None, count: int) -> np.ndarray:
++    """Map FAST-LIVO2 source bit flags to stable RGB colors."""
++
++    if source_flags is None:
++        return np.tile(np.array([[245, 245, 245]], dtype=np.uint8), (count, 1))
++    flags = np.asarray(source_flags, dtype=np.int64).reshape(-1)
++    colors = np.tile(np.array([[180, 180, 180]], dtype=np.uint8), (flags.shape[0], 1))
++    colors[(flags & 1) != 0] = np.array([80, 160, 255], dtype=np.uint8)
++    colors[(flags & 2) != 0] = np.array([255, 205, 80], dtype=np.uint8)
++    colors[(flags & 4) != 0] = np.array([90, 210, 140], dtype=np.uint8)
++    colors[(flags & 8) != 0] = np.array([180, 130, 255], dtype=np.uint8)
++    colors[(flags & 16) != 0] = np.array([255, 110, 110], dtype=np.uint8)
++    return colors
++
++
++def map_livo_confidence_colors(confidences: np.ndarray | None, count: int, channel: int = 2) -> np.ndarray:
++    """Map normal/geometry/track confidence to a blue-to-red colormap."""
++
++    if confidences is None:
++        return np.tile(np.array([[245, 245, 245]], dtype=np.uint8), (count, 1))
++    values = np.asarray(confidences, dtype=np.float32)
++    if values.ndim == 2:
++        values = values[:, min(max(int(channel), 0), values.shape[1] - 1)]
++    values = np.nan_to_num(values.reshape(-1), nan=0.0, posinf=1.0, neginf=0.0).clip(0.0, 1.0)
++    colors = np.zeros((values.shape[0], 3), dtype=np.uint8)
++    colors[:, 0] = (255.0 * values).astype(np.uint8)
++    colors[:, 1] = (180.0 * (1.0 - np.abs(values - 0.5) * 2.0)).astype(np.uint8)
++    colors[:, 2] = (255.0 * (1.0 - values)).astype(np.uint8)
++    return colors
+diff --git a/core/viewer/training_viewer.py b/core/viewer/training_viewer.py
+index 49dc7fc..211d181 100644
+--- a/core/viewer/training_viewer.py
++++ b/core/viewer/training_viewer.py
+@@ -15,6 +15,8 @@ from core.viewer.adapters import (
+     GaussianViewerAdapter,
+     GaussianViewerPayload,
+     clamp_feature_channels,
++    map_livo_confidence_colors,
++    map_livo_source_colors,
+     pack_viser_gaussian_buffer,
+ )
+ from utils.memory import cuda_memory_snapshot
+@@ -109,8 +111,8 @@ class TrainingViewer:
+         self.gui["show_points"] = self.server.gui.add_checkbox("Point Overlay", initial_value=self.show_point_overlay)
+         self.gui["point_color"] = self.server.gui.add_dropdown(
+             "Point Color",
+-            ("solid", "feature"),
+-            initial_value=self.point_overlay_color_mode if self.point_overlay_color_mode in ("solid", "feature") else "solid",
++            ("solid", "feature", "livo_source", "livo_confidence"),
++            initial_value=self.point_overlay_color_mode if self.point_overlay_color_mode in ("solid", "feature", "livo_source", "livo_confidence") else "solid",
+         )
+         self.gui["pick_enabled"] = self.server.gui.add_checkbox("Pick Gaussians", initial_value=self.picking_enabled)
+         self.gui["pick_gesture"] = self.server.gui.add_text("Pick Gesture", initial_value=self._picking_gesture_text(), disabled=True)
+@@ -280,6 +282,14 @@ class TrainingViewer:
+ 
+         if self.point_overlay_color_mode == "feature":
+             colors = (colors_source * 255).clip(0, 255).astype(np.uint8)
++        elif self.point_overlay_color_mode == "livo_source":
++            colors = map_livo_source_colors(payload.livo_source_flags, payload.centers.shape[0])
++            if points.shape[0] != payload.centers.shape[0]:
++                colors = colors[::step]
++        elif self.point_overlay_color_mode == "livo_confidence":
++            colors = map_livo_confidence_colors(payload.livo_confidences, payload.centers.shape[0])
++            if points.shape[0] != payload.centers.shape[0]:
++                colors = colors[::step]
+         else:
+             colors = np.tile(np.array([[245, 245, 245]], dtype=np.uint8), (points.shape[0], 1))
+         if self._point_overlay_handle is not None:
+diff --git a/core/workflow/inspector.py b/core/workflow/inspector.py
+index b5333a1..d3eb21d 100644
+--- a/core/workflow/inspector.py
++++ b/core/workflow/inspector.py
+@@ -4,6 +4,7 @@ from __future__ import annotations
+ 
+ from pathlib import Path
+ 
++from core.backends.colmap import is_livo_workspace
+ from utils.path import get_image_files
+ 
+ from .models import STAGE_ORDER, StageStatus, WorkspaceStatus
+@@ -26,9 +27,10 @@ class WorkspaceInspector:
+ 
+     def inspect(self, workspace: str | Path) -> WorkspaceStatus:
+         root = Path(workspace).expanduser()
++        is_livo = is_livo_workspace(root)
+         stages = [
+-            self._preprocess_status(root),
+-            self._colmap_status(root),
++            self._preprocess_status(root, is_livo=is_livo),
++            self._colmap_status(root, is_livo=is_livo),
+             self._features_status(root),
+             self._fusion_status(root),
+             self._train_status(root),
+@@ -41,7 +43,16 @@ class WorkspaceInspector:
+         ready_for_train = all(self._stage(stages, name).complete for name in ("preprocess", "colmap", "features", "fusion"))
+         return WorkspaceStatus(str(root), stages, next_step=next_step, ready_for_train=ready_for_train)
+ 
+-    def _preprocess_status(self, root: Path) -> StageStatus:
++    def _preprocess_status(self, root: Path, is_livo: bool = False) -> StageStatus:
++        if is_livo:
++            images = get_image_files(root / "images_undistorted")
++            return StageStatus(
++                name="preprocess",
++                complete=bool(images),
++                count=len(images),
++                detail=f"LIVO import: {len(images)} undistorted images" if images else "LIVO import: no undistorted images",
++                path=str(root / "images_undistorted"),
++            )
+         path = root / self.image_dir
+         images = get_image_files(path)
+         return StageStatus(
+@@ -52,12 +63,13 @@ class WorkspaceInspector:
+             path=str(path),
+         )
+ 
+-    def _colmap_status(self, root: Path) -> StageStatus:
++    def _colmap_status(self, root: Path, is_livo: bool = False) -> StageStatus:
+         images = get_image_files(root / "images_undistorted")
+         required = [root / "cameras.bin", root / "images.bin", root / "points3D.bin"]
+         missing = [path.name for path in required if not path.exists()]
+         complete = bool(images) and not missing
+-        detail = f"{len(images)} undistorted images"
++        prefix = "LIVO import: " if is_livo else ""
++        detail = f"{prefix}{len(images)} undistorted images"
+         if missing:
+             detail += f"; missing {', '.join(missing)}"
+         return StageStatus("colmap", complete=complete, count=len(images), detail=detail, path=str(root))
+diff --git a/core/workflow/pipeline.py b/core/workflow/pipeline.py
+index 47cb3e0..a6cf87c 100644
+--- a/core/workflow/pipeline.py
++++ b/core/workflow/pipeline.py
+@@ -10,6 +10,7 @@ from core.inputdata import preprocess_input
+ from core.scene import Scene
+ from core.trainer import GaussianTrainer
+ from core.protocols import SceneUpdate
++from core.backends.colmap import is_livo_workspace
+ from libs.colmap import ColmapRunner
+ from utils.path import ensure_dir, get_image_files
+ 
+@@ -38,12 +39,13 @@ class PipelineRunner:
+         return ensure_dir(self.config.workspace)
+ 
+     def run(self) -> None:
++        self.is_livo_workspace = is_livo_workspace(self.workspace)
+         status = self.inspector.inspect(self.workspace)
+         start = validate_start_step(status, self.request.start_step)
+         self.start_stage = start
+         self.start_index = STAGE_ORDER.index(start)
+         self.total_stages = len(STAGE_ORDER) - self.start_index
+-        needs_input = self.config.overwrite or not status.stage("preprocess").complete
++        needs_input = (self.config.overwrite and not self.is_livo_workspace) or not status.stage("preprocess").complete
+         if start == "preprocess" and needs_input and not str(self.config.get("dataset.input_path", "")).strip():
+             raise RuntimeError("workspace 没有有效预处理图像，必须提供 input_path")
+ 
+@@ -82,6 +84,20 @@ class PipelineRunner:
+             self.store.event("stage_skipped", stage=stage, stage_label=progress["label"], stage_progress=progress, reason="complete and overwrite=false")
+             return
+ 
++        if self.is_livo_workspace and stage in ("preprocess", "colmap"):
++            workspace_status = self.inspector.inspect(self.workspace).to_dict()
++            progress["status"] = "skipped"
++            self.store.update(
++                state="running",
++                stage=stage,
++                stage_label=progress["label"],
++                stage_progress=progress,
++                workspace_status=workspace_status,
++                message=f"跳过 LIVO 已导入步骤 {progress['label']} ({progress['current_index']}/{progress['total']})",
++            )
++            self.store.event("stage_skipped", stage=stage, stage_label=progress["label"], stage_progress=progress, reason="livo import")
++            return
++
+         workspace_status = self.inspector.inspect(self.workspace).to_dict()
+         progress["status"] = "running"
+         self.store.update(
+@@ -185,7 +201,7 @@ class PipelineRunner:
+             images_dir="images_undistorted",
+             features_dir=str(self.config.feature_dir),
+             pointcloud_path=str(self.config.fusion_output),
+-            source_backend="workflow",
++            source_backend="livo" if is_livo_workspace(self.workspace) else "workflow",
+         )
+         scene.apply_update(update)
+ 
+diff --git a/libs/non_diff_mechanism/cuda_rasterizer/auxiliary.h b/libs/non_diff_mechanism/cuda_rasterizer/auxiliary.h
+index 4e87492..9b0f4db 100644
+--- a/libs/non_diff_mechanism/cuda_rasterizer/auxiliary.h
++++ b/libs/non_diff_mechanism/cuda_rasterizer/auxiliary.h
+@@ -46,6 +46,16 @@ __device__ const float FilterInvSquare = 2.0f;
+ // __device__ const float cos_sim_k = 25.0f;
+ __device__ const float cos_sim_lambda = 0.85;
+ __device__ const float cos_sim_k = 100.0f;
++
++// Same frozen-feature comparison in both passes. A missing observation
++// has no direct semantic penalty, but a splat still occludes deeper ones.
++__forceinline__ __device__ float featureMismatch(float dot, float norm2, float gt_norm2)
++{
++	if (!(norm2 > 0.f && gt_norm2 > 0.f)) return 0.f;
++	const float cosine = dot / (sqrtf(norm2) * sqrtf(gt_norm2));
++	return 2.f / (1.f + expf(cos_sim_k * (cosine - cos_sim_lambda)));
++}
++
+ // Spherical harmonics coefficients
+ __device__ const float SH_C0 = 0.28209479177387814f;
+ __device__ const float SH_C1 = 0.4886025119029199f;
+diff --git a/libs/non_diff_mechanism/cuda_rasterizer/backward.cu b/libs/non_diff_mechanism/cuda_rasterizer/backward.cu
+index 8539fed..b3aa51b 100644
+--- a/libs/non_diff_mechanism/cuda_rasterizer/backward.cu
++++ b/libs/non_diff_mechanism/cuda_rasterizer/backward.cu
+@@ -138,6 +138,107 @@ __device__ void computeColorFromSH(int idx, int deg, int max_coeffs, const glm::
+ 	dL_dmeans[idx] += glm::vec3(dL_dmean.x, dL_dmean.y, dL_dmean.z);
+ }
+ 
++__device__ void computeSnnWeightFromSH(int idx, int deg, int max_coeffs, const glm::vec3* means, glm::vec3 campos, const float* snn_sh_weights, const float* dL_dsnn_activation_weights, glm::vec3* dL_dmeans, float* dL_dsnn_sh_weights)
++{
++	glm::vec3 pos = means[idx];
++	glm::vec3 dir_orig = pos - campos;
++	glm::vec3 dir = dir_orig / glm::length(dir_orig);
++
++	const float* sh = snn_sh_weights + idx * max_coeffs;
++	float* dL_dsh = dL_dsnn_sh_weights + idx * max_coeffs;
++	const float dL_dweight = dL_dsnn_activation_weights[idx];
++
++	float dWeightdx = 0.0f;
++	float dWeightdy = 0.0f;
++	float dWeightdz = 0.0f;
++	float x = dir.x;
++	float y = dir.y;
++	float z = dir.z;
++
++	dL_dsh[0] = SH_C0 * dL_dweight;
++	if (deg > 0)
++	{
++		float dWeightdsh1 = -SH_C1 * y;
++		float dWeightdsh2 = SH_C1 * z;
++		float dWeightdsh3 = -SH_C1 * x;
++		dL_dsh[1] = dWeightdsh1 * dL_dweight;
++		dL_dsh[2] = dWeightdsh2 * dL_dweight;
++		dL_dsh[3] = dWeightdsh3 * dL_dweight;
++
++		dWeightdx = -SH_C1 * sh[3];
++		dWeightdy = -SH_C1 * sh[1];
++		dWeightdz = SH_C1 * sh[2];
++
++		if (deg > 1)
++		{
++			float xx = x * x, yy = y * y, zz = z * z;
++			float xy = x * y, yz = y * z, xz = x * z;
++
++			float dWeightdsh4 = SH_C2[0] * xy;
++			float dWeightdsh5 = SH_C2[1] * yz;
++			float dWeightdsh6 = SH_C2[2] * (2.f * zz - xx - yy);
++			float dWeightdsh7 = SH_C2[3] * xz;
++			float dWeightdsh8 = SH_C2[4] * (xx - yy);
++			dL_dsh[4] = dWeightdsh4 * dL_dweight;
++			dL_dsh[5] = dWeightdsh5 * dL_dweight;
++			dL_dsh[6] = dWeightdsh6 * dL_dweight;
++			dL_dsh[7] = dWeightdsh7 * dL_dweight;
++			dL_dsh[8] = dWeightdsh8 * dL_dweight;
++
++			dWeightdx += SH_C2[0] * y * sh[4] + SH_C2[2] * 2.f * -x * sh[6] + SH_C2[3] * z * sh[7] + SH_C2[4] * 2.f * x * sh[8];
++			dWeightdy += SH_C2[0] * x * sh[4] + SH_C2[1] * z * sh[5] + SH_C2[2] * 2.f * -y * sh[6] + SH_C2[4] * 2.f * -y * sh[8];
++			dWeightdz += SH_C2[1] * y * sh[5] + SH_C2[2] * 2.f * 2.f * z * sh[6] + SH_C2[3] * x * sh[7];
++
++			if (deg > 2)
++			{
++				float dWeightdsh9 = SH_C3[0] * y * (3.f * xx - yy);
++				float dWeightdsh10 = SH_C3[1] * xy * z;
++				float dWeightdsh11 = SH_C3[2] * y * (4.f * zz - xx - yy);
++				float dWeightdsh12 = SH_C3[3] * z * (2.f * zz - 3.f * xx - 3.f * yy);
++				float dWeightdsh13 = SH_C3[4] * x * (4.f * zz - xx - yy);
++				float dWeightdsh14 = SH_C3[5] * z * (xx - yy);
++				float dWeightdsh15 = SH_C3[6] * x * (xx - 3.f * yy);
++				dL_dsh[9] = dWeightdsh9 * dL_dweight;
++				dL_dsh[10] = dWeightdsh10 * dL_dweight;
++				dL_dsh[11] = dWeightdsh11 * dL_dweight;
++				dL_dsh[12] = dWeightdsh12 * dL_dweight;
++				dL_dsh[13] = dWeightdsh13 * dL_dweight;
++				dL_dsh[14] = dWeightdsh14 * dL_dweight;
++				dL_dsh[15] = dWeightdsh15 * dL_dweight;
++
++				dWeightdx += (
++					SH_C3[0] * sh[9] * 3.f * 2.f * xy +
++					SH_C3[1] * sh[10] * yz +
++					SH_C3[2] * sh[11] * -2.f * xy +
++					SH_C3[3] * sh[12] * -3.f * 2.f * xz +
++					SH_C3[4] * sh[13] * (-3.f * xx + 4.f * zz - yy) +
++					SH_C3[5] * sh[14] * 2.f * xz +
++					SH_C3[6] * sh[15] * 3.f * (xx - yy));
++
++				dWeightdy += (
++					SH_C3[0] * sh[9] * 3.f * (xx - yy) +
++					SH_C3[1] * sh[10] * xz +
++					SH_C3[2] * sh[11] * (-3.f * yy + 4.f * zz - xx) +
++					SH_C3[3] * sh[12] * -3.f * 2.f * yz +
++					SH_C3[4] * sh[13] * -2.f * xy +
++					SH_C3[5] * sh[14] * -2.f * yz +
++					SH_C3[6] * sh[15] * -3.f * 2.f * xy);
++
++				dWeightdz += (
++					SH_C3[1] * sh[10] * xy +
++					SH_C3[2] * sh[11] * 4.f * 2.f * yz +
++					SH_C3[3] * sh[12] * 3.f * (2.f * zz - xx - yy) +
++					SH_C3[4] * sh[13] * 4.f * 2.f * xz +
++					SH_C3[5] * sh[14] * (xx - yy));
++			}
++		}
++	}
++
++	glm::vec3 dL_ddir(dWeightdx * dL_dweight, dWeightdy * dL_dweight, dWeightdz * dL_dweight);
++	float3 dL_dmean = dnormvdv(float3{ dir_orig.x, dir_orig.y, dir_orig.z }, float3{ dL_ddir.x, dL_ddir.y, dL_ddir.z });
++	dL_dmeans[idx] += glm::vec3(dL_dmean.x, dL_dmean.y, dL_dmean.z);
++}
++
+ 
+ // Backward version of the rendering procedure.
+ template <uint32_t C>
+@@ -154,6 +255,8 @@ renderCUDA(
+ 	const float* __restrict__ transMats,
+ 	const float* __restrict__ colors,
+ 	const float* __restrict__ semantic_feature,
++	const float* __restrict__ snn_activation_weights,
++	const float* __restrict__ snn_thresholds,
+ 	const float* __restrict__ depths,
+ 	const float* __restrict__ final_Ts,
+ 	const uint32_t* __restrict__ n_contrib,
+@@ -166,8 +269,8 @@ renderCUDA(
+ 	float* __restrict__ dL_dnormal3D,
+ 	float* __restrict__ dL_dopacity,
+ 	float* __restrict__ dL_dcolors,
+-	// float* __restrict__ dL_dsemantic_feature,
+-	float* collected_semantic_feature)
++	float* __restrict__ dL_dsnn_activation_weights,
++	float* __restrict__ dL_dsnn_thresholds)
+ {
+ 	// We rasterize again. Compute necessary block info.
+ 	auto block = cg::this_thread_block();
+@@ -214,7 +317,6 @@ renderCUDA(
+ 	float SF[NUM_SEMANTIC_CHANNELS] = {0};
+ 	float SF_other[NUM_SEMANTIC_CHANNELS] = {0};
+ 	float WF = 0.0f;
+-	float dot_other = 0.0f;
+ 	float Sigmoid_WF = 0.0f;
+ 
+ #if RENDER_AXUTILITY
+@@ -239,7 +341,7 @@ renderCUDA(
+ 			dL_dnormal2D[i] = dL_depths[(NORMAL_OFFSET + i) * H * W + pix_id];
+ 
+ 		dL_dmedian_depth = dL_depths[MIDDEPTH_OFFSET * H * W + pix_id];
+-		W_N = dL_depths[WEIGHT_OFFSET  * H * W + pix_id];
++		W_N = final_Ts[3 * H * W + pix_id];  // Saved sum of weights with valid features.
+ 		dL_dfgtfist = dL_depths[WEIGHT_OFFSET_SIGMOID  * H * W + pix_id];
+ 		// dL_dswf = dL_depths[WEIGHT_OFFSET_SIGMOID * H * W + pix_id];
+ 		// dL_dmax_dweight = dL_depths[MEDIAN_WEIGHT_OFFSET * H * W + pix_id];
+@@ -302,8 +404,6 @@ renderCUDA(
+ 			collected_Tw[block.thread_rank()] = {transMats[9 * coll_id+6], transMats[9 * coll_id+7], transMats[9 * coll_id+8]};
+ 			for (int i = 0; i < C; i++)
+ 				collected_colors[i * BLOCK_SIZE + block.thread_rank()] = colors[coll_id * C + i];
+-			for (int i = 0; i < NUM_SEMANTIC_CHANNELS; i++)
+-				collected_semantic_feature[i * BLOCK_SIZE + block.thread_rank()] = semantic_feature[coll_id * NUM_SEMANTIC_CHANNELS + i];
+ 				// collected_depths[block.thread_rank()] = depths[coll_id];
+ 		}
+ 		block.sync();
+@@ -425,36 +525,36 @@ renderCUDA(
+ 			float sqrt_f_gt = 0.0f;
+ 			for (int ch = 0; ch < NUM_SEMANTIC_CHANNELS; ch++){
+ 				float f_gt = feature_map_gt_val[ch];
+-				float f_i = collected_semantic_feature[ch * BLOCK_SIZE + j];
++				const float f_i = semantic_feature[global_id * NUM_SEMANTIC_CHANNELS + ch];
+ 				dot_norm += f_gt * f_i;				
+ 				sqrt_f_i += f_i * f_i;
+ 				sqrt_f_gt += f_gt * f_gt;
+ 			}
+-			float gt_cos_value = dot_norm / (sqrt(sqrt_f_i) * sqrt(sqrt_f_gt));
+-
+-			float sigmoid = 2.0 / (1.0 + exp(cos_sim_k * (gt_cos_value - cos_sim_lambda)));
+-			// float sigmoid = 1 - gt_cos_value;
+-			float sigmoid_gt = 2.0 / (1.0 + exp(cos_sim_k * (gt_cos_value - cos_sim_lambda)));
+-			// float sigmoid_gt = 1 - gt_cos_value;
+-			float dL_dgt_weight = sigmoid_gt * dL_dfgtfist;
+-			dL_dalpha += T * dL_dgt_weight - 1/(1 - alpha) * last_fgt;
+-			last_fgt += dL_dgt_weight * w;
+-
+-			float dot_seg = 0.0f;
+-			for (int ch = 0; ch < NUM_SEMANTIC_CHANNELS; ch++)
+-			{
+-				const float f_i = collected_semantic_feature[ch * BLOCK_SIZE + j] / sqrt(sqrt_f_i);
+-				dot_other += SF_other[ch] * f_i; 
+-				SF_other[ch] += sigmoid * w * f_i;//F_i_k+1
+-				SF[ch] +=  w * f_i;
+-				dot_seg += (F_N[ch] - SF[ch]) * f_i;				
++			const float mismatch = featureMismatch(dot_norm, sqrt_f_i, sqrt_f_gt);
++			const float dL_dgt_weight = mismatch * dL_dfgtfist;
++			float dL_seg_dweight = 0.f;
++			if (sqrt_f_i > 0.f) {
++				float dot_seg = 0.f, dot_other = 0.f;
++				for (int ch = 0; ch < NUM_SEMANTIC_CHANNELS; ch++) {
++					const float f_i = semantic_feature[global_id * NUM_SEMANTIC_CHANNELS + ch] / sqrtf(sqrt_f_i);
++					dot_other += SF_other[ch] * f_i;
++					SF_other[ch] += mismatch * w * f_i;
++					SF[ch] += w * f_i;
++					dot_seg += (F_N[ch] - SF[ch]) * f_i;
++				}
++				WF += w;
++				// Earlier terms are recovered from forward totals. Later terms
++				// carry their own mismatch, not that of the current splat.
++				dL_seg_dweight = (mismatch * (W_N - WF - dot_seg) + Sigmoid_WF - dot_other) * dL_dsegfist;
++				Sigmoid_WF += mismatch * w;
++			}
++			const float dL_dmass = dL_depths[WEIGHT_OFFSET * H * W + pix_id];
++			if (opa * G < 0.99f) {
++				dL_dalpha += T * (dL_dgt_weight + dL_seg_dweight)
++					+ (T_final * dL_dmass - last_fgt - last_fseg) / (1.f - alpha);
+ 			}
+-			WF += w;
+-			float dL_seg_dweight = (sigmoid * (W_N - WF - dot_seg) + Sigmoid_WF - dot_other) * dL_dsegfist; 
+-			Sigmoid_WF += sigmoid * w;
+-			dL_dalpha += T * dL_seg_dweight - 1/(1 - alpha) * last_fseg;
++			last_fgt += dL_dgt_weight * w;
+ 			last_fseg += dL_seg_dweight * w;
+-			// }
+ 
+ 			// Account for fact that alpha also influences how much of
+ 			// the background color is added if nothing left to blend
+@@ -659,6 +759,7 @@ __global__ void preprocessCUDA(
+ 	const float* transMats,
+ 	const int* radii,
+ 	const float* shs,
++	const float* snn_sh_weights,
+ 	const bool* clamped,
+ 	const glm::vec2* scales,
+ 	const glm::vec4* rotations,
+@@ -675,6 +776,8 @@ __global__ void preprocessCUDA(
+ 	const float* dL_dnormal3Ds,
+ 	float* dL_dcolors,
+ 	float* dL_dshs,
++	float* dL_dsnn_activation_weights,
++	float* dL_dsnn_sh_weights,
+ 	float3* dL_dmean2Ds,
+ 	glm::vec3* dL_dmean3Ds,
+ 	glm::vec2* dL_dscales,
+@@ -702,6 +805,8 @@ __global__ void preprocessCUDA(
+ 
+ 	if (shs)
+ 		computeColorFromSH(idx, D, M, (glm::vec3*)means3D, *campos, shs, clamped, (glm::vec3*)dL_dcolors, (glm::vec3*)dL_dmean3Ds, (glm::vec3*)dL_dshs);
++	if (snn_sh_weights && dL_dsnn_activation_weights && dL_dsnn_sh_weights)
++		computeSnnWeightFromSH(idx, D, SNN_SH_WEIGHT_DIM, (glm::vec3*)means3D, *campos, snn_sh_weights, dL_dsnn_activation_weights, (glm::vec3*)dL_dmean3Ds, dL_dsnn_sh_weights);
+ 	
+ 	// hack the gradient here for densitification
+ 	float depth = transMats[idx * 9 + 8];
+@@ -715,6 +820,7 @@ void BACKWARD::preprocess(
+ 	const float3* means3D,
+ 	const int* radii,
+ 	const float* shs,
++	const float* snn_sh_weights,
+ 	const bool* clamped,
+ 	const glm::vec2* scales,
+ 	const glm::vec4* rotations,
+@@ -730,6 +836,8 @@ void BACKWARD::preprocess(
+ 	float* dL_dtransMats,
+ 	float* dL_dcolors,
+ 	float* dL_dshs,
++	float* dL_dsnn_activation_weights,
++	float* dL_dsnn_sh_weights,
+ 	glm::vec3* dL_dmean3Ds,
+ 	glm::vec2* dL_dscales,
+ 	glm::vec4* dL_drots)
+@@ -740,6 +848,7 @@ void BACKWARD::preprocess(
+ 		transMats,
+ 		radii,
+ 		shs,
++		snn_sh_weights,
+ 		clamped,
+ 		(glm::vec2*)scales,
+ 		(glm::vec4*)rotations,
+@@ -755,6 +864,8 @@ void BACKWARD::preprocess(
+ 		dL_dnormal3Ds,
+ 		dL_dcolors,
+ 		dL_dshs,
++		dL_dsnn_activation_weights,
++		dL_dsnn_sh_weights,
+ 		dL_dmean2Ds,
+ 		dL_dmean3Ds,
+ 		dL_dscales,
+@@ -775,6 +886,8 @@ void BACKWARD::render(
+ 	const float* colors,
+ 	const float* semantic_feature,
+ 	const float* transMats,
++	const float* snn_activation_weights,
++	const float* snn_thresholds,
+ 	const float* depths,
+ 	const float* final_Ts,
+ 	const uint32_t* n_contrib,
+@@ -787,8 +900,8 @@ void BACKWARD::render(
+ 	float* dL_dnormal3D,
+ 	float* dL_dopacity,
+ 	float* dL_dcolors,
+-	// float* dL_dsemantic_feature,
+-	float* collected_semantic_feature)
++	float* dL_dsnn_activation_weights,
++	float* dL_dsnn_thresholds)
+ {
+ 	renderCUDA<NUM_CHANNELS> << <grid, block >> >(
+ 		ranges,
+@@ -802,6 +915,8 @@ void BACKWARD::render(
+ 		transMats,
+ 		colors,
+ 		semantic_feature,
++		snn_activation_weights,
++		snn_thresholds,
+ 		depths,
+ 		final_Ts,
+ 		n_contrib,
+@@ -814,6 +929,6 @@ void BACKWARD::render(
+ 		dL_dnormal3D,
+ 		dL_dopacity,
+ 		dL_dcolors,
+-		// dL_dsemantic_feature,
+-		collected_semantic_feature);
++		dL_dsnn_activation_weights,
++		dL_dsnn_thresholds);
+ }
+diff --git a/libs/non_diff_mechanism/cuda_rasterizer/backward.h b/libs/non_diff_mechanism/cuda_rasterizer/backward.h
+index 51e7864..40e903b 100644
+--- a/libs/non_diff_mechanism/cuda_rasterizer/backward.h
++++ b/libs/non_diff_mechanism/cuda_rasterizer/backward.h
+@@ -30,9 +30,11 @@ namespace BACKWARD
+ 		const float* bg_color,
+ 		const float2* means2D,
+ 		const float4* normal_opacity,
+-		const float* transMats,
+ 		const float* colors,
+ 		const float* semantic_feature,
++		const float* transMats,
++		const float* snn_activation_weights,
++		const float* snn_thresholds,
+ 		const float* depths,
+ 		const float* final_Ts,
+ 		const uint32_t* n_contrib,
+@@ -45,14 +47,15 @@ namespace BACKWARD
+ 		float* dL_dnormal3D,
+ 		float* dL_dopacity,
+ 		float* dL_dcolors,
+-		// float* dL_dsemantic_feature,
+-		float* collected_semantic_feature);
++		float* dL_dsnn_activation_weights,
++		float* dL_dsnn_thresholds);
+ 
+ 	void preprocess(
+ 		int P, int D, int M,
+ 		const float3* means,
+ 		const int* radii,
+ 		const float* shs,
++		const float* snn_sh_weights,
+ 		const bool* clamped,
+ 		const glm::vec2* scales,
+ 		const glm::vec4* rotations,
+@@ -68,6 +71,8 @@ namespace BACKWARD
+ 		float* dL_dtransMat,
+ 		float* dL_dcolor,
+ 		float* dL_dsh,
++		float* dL_dsnn_activation_weights,
++		float* dL_dsnn_sh_weights,
+ 		glm::vec3* dL_dmeans,
+ 		glm::vec2* dL_dscale,
+ 		glm::vec4* dL_drot);
+diff --git a/libs/non_diff_mechanism/cuda_rasterizer/config.h b/libs/non_diff_mechanism/cuda_rasterizer/config.h
+index 9a0287f..0d1f8f2 100644
+--- a/libs/non_diff_mechanism/cuda_rasterizer/config.h
++++ b/libs/non_diff_mechanism/cuda_rasterizer/config.h
+@@ -16,6 +16,7 @@
+ // #define NUM_SEMANTIC_CHANNELS 32 // Subject to change
+ #define NUM_SEMANTIC_CHANNELS 32 // Subject to change
+ #define SELECT_NUM_SEMANTIC_CHANNELS 3 // Subject to change
++#define SNN_SH_WEIGHT_DIM 16
+ 
+ #define BLOCK_X 16
+ #define BLOCK_Y 16
+diff --git a/libs/non_diff_mechanism/cuda_rasterizer/forward.cu b/libs/non_diff_mechanism/cuda_rasterizer/forward.cu
+index 31da17e..c6ac3ac 100644
+--- a/libs/non_diff_mechanism/cuda_rasterizer/forward.cu
++++ b/libs/non_diff_mechanism/cuda_rasterizer/forward.cu
+@@ -70,6 +70,50 @@ __device__ glm::vec3 computeColorFromSH(int idx, int deg, int max_coeffs, const
+ 	return glm::max(result, 0.0f);
+ }
+ 
++// Decode SNN SH coefficients B into a per-Gaussian scalar activation weight.
++__device__ float computeSnnWeightFromSH(int idx, int deg, int max_coeffs, const glm::vec3* means, glm::vec3 campos, const float* snn_sh_weights)
++{
++	glm::vec3 pos = means[idx];
++	glm::vec3 dir = pos - campos;
++	dir = dir / glm::length(dir);
++
++	const float* sh = snn_sh_weights + idx * max_coeffs;
++	float result = SH_C0 * sh[0];
++
++	if (deg > 0)
++	{
++		float x = dir.x;
++		float y = dir.y;
++		float z = dir.z;
++		result = result - SH_C1 * y * sh[1] + SH_C1 * z * sh[2] - SH_C1 * x * sh[3];
++
++		if (deg > 1)
++		{
++			float xx = x * x, yy = y * y, zz = z * z;
++			float xy = x * y, yz = y * z, xz = x * z;
++			result = result +
++				SH_C2[0] * xy * sh[4] +
++				SH_C2[1] * yz * sh[5] +
++				SH_C2[2] * (2.0f * zz - xx - yy) * sh[6] +
++				SH_C2[3] * xz * sh[7] +
++				SH_C2[4] * (xx - yy) * sh[8];
++
++			if (deg > 2)
++			{
++				result = result +
++					SH_C3[0] * y * (3.0f * xx - yy) * sh[9] +
++					SH_C3[1] * xy * z * sh[10] +
++					SH_C3[2] * y * (4.0f * zz - xx - yy) * sh[11] +
++					SH_C3[3] * z * (2.0f * zz - 3.0f * xx - 3.0f * yy) * sh[12] +
++					SH_C3[4] * x * (4.0f * zz - xx - yy) * sh[13] +
++					SH_C3[5] * z * (xx - yy) * sh[14] +
++					SH_C3[6] * x * (xx - 3.0f * yy) * sh[15];
++			}
++		}
++	}
++	return result;
++}
++
+ // Compute a 2D-to-2D mapping matrix from a tangent plane into a image plane
+ // given a 2D gaussian parameters.
+ __device__ void compute_transmat(
+@@ -153,6 +197,7 @@ __global__ void preprocessCUDA(int P, int D, int M,
+ 	const glm::vec4* rotations,
+ 	const float* opacities,
+ 	const float* shs,
++	const float* snn_sh_weights,
+ 	bool* clamped,
+ 	const float* transMat_precomp,
+ 	const float* colors_precomp,
+@@ -167,6 +212,7 @@ __global__ void preprocessCUDA(int P, int D, int M,
+ 	float* depths,
+ 	float* transMats,
+ 	float* rgb,
++	float* snn_activation_weights,
+ 	float4* normal_opacity,
+ 	const dim3 grid,
+ 	uint32_t* tiles_touched,
+@@ -242,6 +288,13 @@ __global__ void preprocessCUDA(int P, int D, int M,
+ 		rgb[idx * C + 1] = result.y;
+ 		rgb[idx * C + 2] = result.z;
+ 	}
++	if (snn_activation_weights != nullptr) {
++		snn_activation_weights[idx] = 0.0f;
++	}
++	if (snn_sh_weights != nullptr && snn_activation_weights != nullptr) {
++		snn_activation_weights[idx] = computeSnnWeightFromSH(idx, D, SNN_SH_WEIGHT_DIM, (glm::vec3*)orig_points, *cam_pos, snn_sh_weights);
++		
++	}
+ 
+ 	depths[idx] = p_view.z;
+ 	radii[idx] = (int)radius;
+@@ -264,6 +317,8 @@ renderCUDA(
+ 	const float2* __restrict__ points_xy_image,
+ 	const float* __restrict__ features,
+ 	const float *__restrict__ semantics,
++	const float* __restrict__ snn_activation_weights,
++	const float* __restrict__ snn_thresholds,
+ 	const float* __restrict__ transMats,
+ 	const float* __restrict__ depths,
+ 	const float4* __restrict__ normal_opacity,
+@@ -312,7 +367,7 @@ renderCUDA(
+ 	uint32_t last_contributor = 0;
+ 	float C[CHANNELS] = {0};
+ 	float SF[NUM_SEMANTIC_CHANNELS] = {0};
+-	float WF = {0.0};
++	float WF = 0.f, valid_weight = 0.f;
+ 	// float sig_WF = {0.0};
+ 
+ #if RENDER_AXUTILITY
+@@ -436,28 +491,19 @@ renderCUDA(
+ 				sqrt_f_i += f_i * f_i;
+ 				sqrt_f_gt += f_gt * f_gt;
+ 			}			
+-			float gt_cos_value = dot_norm / (sqrt(sqrt_f_i) * sqrt(sqrt_f_gt));
+-
+-			
+-			float sigmoid = 2.0 / (1.0 + exp(cos_sim_k * (gt_cos_value - cos_sim_lambda)));
+-			// float sigmoid_gt = 1 - gt_cos_value;
+-			float sigmoid_gt = 2.0 / (1.0 + exp(cos_sim_k * (gt_cos_value - cos_sim_lambda)));
+-			f_gt_dist += sigmoid_gt * w;
+-
+-			float dot_loss = 0.0f;
+-			for (int ch = 0; ch < NUM_SEMANTIC_CHANNELS; ch++) {
+-				// const float f_i = semantics[collected_id[j] * NUM_SEMANTIC_CHANNELS + ch] / norm_f_i; 
+-				const float f_i = semantics[collected_id[j] * NUM_SEMANTIC_CHANNELS + ch] / sqrt(sqrt_f_i); 
+-				dot_loss += SF[ch] * f_i;
+-				SF[ch] += f_i * alpha * T;
++			const float mismatch = featureMismatch(dot_norm, sqrt_f_i, sqrt_f_gt);
++			f_gt_dist += mismatch * w;
++			if (sqrt_f_i > 0.f) {
++				float dot_loss = 0.f;
++				for (int ch = 0; ch < NUM_SEMANTIC_CHANNELS; ch++) {
++					const float f_i = semantics[collected_id[j] * NUM_SEMANTIC_CHANNELS + ch] / sqrtf(sqrt_f_i);
++					dot_loss += SF[ch] * f_i;
++					SF[ch] += f_i * w;
++				}
++				f_dist += mismatch * w * (valid_weight - dot_loss);
++				valid_weight += w;
+ 			}
+-			// float sigmoid = 1.0 / (1.0 + exp(cos_sim_k * (gt_cos_value - cos_sim_lambda)));
+-			f_dist += sigmoid * w  * (WF - dot_loss);
+-			WF += w;	
+-			// }
+-
+-			// f_gt_dist += sigmoid * w;
+-			// sig_WF += sigmoid * w;
++			WF += w;
+ #endif
+ 
+ 			// Eq. (3) from 3D Gaussian splatting paper.
+@@ -487,6 +533,7 @@ renderCUDA(
+ 		n_contrib[pix_id + H * W] = median_contributor;
+ 		final_T[pix_id + H * W] = M1;
+ 		final_T[pix_id + 2 * H * W] = M2;
++		final_T[pix_id + 3 * H * W] = valid_weight;
+ 		out_others[pix_id + DEPTH_OFFSET * H * W] = D;
+ 		out_others[pix_id + ALPHA_OFFSET * H * W] = 1 - T;
+ 		for (int ch=0; ch<3; ch++) out_others[pix_id + (NORMAL_OFFSET+ch) * H * W] = N[ch];
+@@ -510,6 +557,8 @@ void FORWARD::render(
+ 	const float2* means2D,
+ 	const float* colors,
+ 	const float* semantic_feature,
++	const float* snn_activation_weights,
++	const float* snn_thresholds,
+ 	const float* transMats,
+ 	const float* depths,
+ 	const float4* normal_opacity,
+@@ -529,6 +578,8 @@ void FORWARD::render(
+ 		means2D,
+ 		colors,
+ 		semantic_feature,
++		snn_activation_weights,
++		snn_thresholds,
+ 		transMats,
+ 		depths,
+ 		normal_opacity,
+@@ -547,6 +598,7 @@ void FORWARD::preprocess(int P, int D, int M,
+ 	const glm::vec4* rotations,
+ 	const float* opacities,
+ 	const float* shs,
++	const float* snn_sh_weights,
+ 	bool* clamped,
+ 	const float* transMat_precomp,
+ 	const float* colors_precomp,
+@@ -561,6 +613,7 @@ void FORWARD::preprocess(int P, int D, int M,
+ 	float* depths,
+ 	float* transMats,
+ 	float* rgb,
++	float* snn_activation_weights,
+ 	float4* normal_opacity,
+ 	const dim3 grid,
+ 	uint32_t* tiles_touched,
+@@ -574,6 +627,7 @@ void FORWARD::preprocess(int P, int D, int M,
+ 		rotations,
+ 		opacities,
+ 		shs,
++		snn_sh_weights,
+ 		clamped,
+ 		transMat_precomp,
+ 		colors_precomp,
+@@ -588,6 +642,7 @@ void FORWARD::preprocess(int P, int D, int M,
+ 		depths,
+ 		transMats,
+ 		rgb,
++		snn_activation_weights,
+ 		normal_opacity,
+ 		grid,
+ 		tiles_touched,
+diff --git a/libs/non_diff_mechanism/cuda_rasterizer/forward.h b/libs/non_diff_mechanism/cuda_rasterizer/forward.h
+index 211911a..83f26ce 100644
+--- a/libs/non_diff_mechanism/cuda_rasterizer/forward.h
++++ b/libs/non_diff_mechanism/cuda_rasterizer/forward.h
+@@ -28,6 +28,7 @@ namespace FORWARD
+ 		const glm::vec4* rotations,
+ 		const float* opacities,
+ 		const float* shs,
++		const float* snn_sh_weights,
+ 		bool* clamped,
+ 		const float* transMat_precomp,
+ 		const float* colors_precomp,
+@@ -44,6 +45,7 @@ namespace FORWARD
+ 		// float3* normals,
+ 		float* transMats,
+ 		float* colors,
++		float* snn_activation_weights,
+ 		float4* normal_opacity,
+ 		const dim3 grid,
+ 		uint32_t* tiles_touched,
+@@ -60,6 +62,8 @@ namespace FORWARD
+ 		const float2* points_xy_image,
+ 		const float* features,
+ 		const float* semantic_feature,
++		const float* snn_activation_weights,
++		const float* snn_thresholds,
+ 		const float* transMats,
+ 		const float* depths,
+ 		const float4* normal_opacity,
+diff --git a/libs/non_diff_mechanism/cuda_rasterizer/rasterizer.h b/libs/non_diff_mechanism/cuda_rasterizer/rasterizer.h
+index f9704e1..5c80ecb 100644
+--- a/libs/non_diff_mechanism/cuda_rasterizer/rasterizer.h
++++ b/libs/non_diff_mechanism/cuda_rasterizer/rasterizer.h
+@@ -40,6 +40,8 @@ namespace CudaRasterizer
+ 			const float* shs,
+ 			const float* colors_precomp,
+ 			const float* semantic_feature,
++			const float* snn_sh_weights,
++			const float* snn_thresholds,
+ 			const float* opacities,
+ 			const float* scales,
+ 			const float scale_modifier,
+@@ -65,6 +67,8 @@ namespace CudaRasterizer
+ 			const float* shs,
+ 			const float* colors_precomp,
+ 			const float* semantic_feature,
++			const float* snn_sh_weights,
++			const float* snn_thresholds,
+ 			const float* scales,
+ 			const float scale_modifier,
+ 			const float* rotations,
+@@ -89,6 +93,9 @@ namespace CudaRasterizer
+ 			float* dL_dmean3D,
+ 			float* dL_dtransMat,
+ 			float* dL_dsh,
++			float* dL_dsnn_activation_weights,
++			float* dL_dsnn_sh_weights,
++			float* dL_dsnn_thresholds,
+ 			float* dL_dscale,
+ 			float* dL_drot,
+ 			bool debug);
+diff --git a/libs/non_diff_mechanism/cuda_rasterizer/rasterizer_impl.cu b/libs/non_diff_mechanism/cuda_rasterizer/rasterizer_impl.cu
+index 6a33007..09527e6 100644
+--- a/libs/non_diff_mechanism/cuda_rasterizer/rasterizer_impl.cu
++++ b/libs/non_diff_mechanism/cuda_rasterizer/rasterizer_impl.cu
+@@ -163,6 +163,7 @@ CudaRasterizer::GeometryState CudaRasterizer::GeometryState::fromChunk(char*& ch
+ 	obtain(chunk, geom.normal_opacity, P, 128);
+ 	obtain(chunk, geom.rgb, P * 3, 128);
+ 	obtain(chunk, geom.semantic_feature, P * NUM_SEMANTIC_CHANNELS, 128);
++	obtain(chunk, geom.snn_activation_weights, P, 128);
+ 	obtain(chunk, geom.tiles_touched, P, 128);
+ 	cub::DeviceScan::InclusiveSum(nullptr, geom.scan_size, geom.tiles_touched, geom.tiles_touched, P);
+ 	obtain(chunk, geom.scanning_space, geom.scan_size, 128);
+@@ -173,7 +174,7 @@ CudaRasterizer::GeometryState CudaRasterizer::GeometryState::fromChunk(char*& ch
+ CudaRasterizer::ImageState CudaRasterizer::ImageState::fromChunk(char*& chunk, size_t N)
+ {
+ 	ImageState img;
+-	obtain(chunk, img.accum_alpha, N * 3, 128);
++	obtain(chunk, img.accum_alpha, N * 4, 128);  // T, M1, M2, valid feature weight
+ 	obtain(chunk, img.n_contrib, N * 2, 128);
+ 	obtain(chunk, img.ranges, N, 128);
+ 	return img;
+@@ -208,6 +209,8 @@ int CudaRasterizer::Rasterizer::forward(
+ 	const float* shs,
+ 	const float* colors_precomp,
+ 	const float* semantic_feature,
++	const float* snn_sh_weights,
++	const float* snn_thresholds,
+ 	const float* opacities,
+ 	const float* scales,
+ 	const float scale_modifier,
+@@ -258,6 +261,7 @@ int CudaRasterizer::Rasterizer::forward(
+ 		(glm::vec4*)rotations,
+ 		opacities,
+ 		shs,
++		snn_sh_weights,
+ 		geomState.clamped,
+ 		transMat_precomp,
+ 		colors_precomp,
+@@ -271,6 +275,7 @@ int CudaRasterizer::Rasterizer::forward(
+ 		geomState.depths,
+ 		geomState.transMat,
+ 		geomState.rgb,
++		geomState.snn_activation_weights,
+ 		geomState.normal_opacity,
+ 		tile_grid,
+ 		geomState.tiles_touched,
+@@ -335,6 +340,8 @@ int CudaRasterizer::Rasterizer::forward(
+ 		geomState.means2D,
+ 		feature_ptr,
+ 		semantic_feature,
++		geomState.snn_activation_weights,
++		snn_thresholds,
+ 		transMat_ptr,
+ 		geomState.depths,
+ 		geomState.normal_opacity,
+@@ -359,6 +366,8 @@ void CudaRasterizer::Rasterizer::backward(
+ 	const float* shs,
+ 	const float* colors_precomp,
+ 	const float* semantic_feature,
++	const float* snn_sh_weights,
++	const float* snn_thresholds,
+ 	const float* scales,
+ 	const float scale_modifier,
+ 	const float* rotations,
+@@ -383,6 +392,9 @@ void CudaRasterizer::Rasterizer::backward(
+ 	float* dL_dmean3D,
+ 	float* dL_dtransMat,
+ 	float* dL_dsh,
++	float* dL_dsnn_activation_weights,
++	float* dL_dsnn_sh_weights,
++	float* dL_dsnn_thresholds,
+ 	float* dL_dscale,
+ 	float* dL_drot,
+ 	bool debug)
+@@ -409,8 +421,6 @@ void CudaRasterizer::Rasterizer::backward(
+ 	const float* depth_ptr = geomState.depths;
+ 	const float* transMat_ptr = (transMat_precomp != nullptr) ? transMat_precomp : geomState.transMat;
+ 
+-	float* collected_semantic_feature; 
+-	cudaMalloc((void**)&collected_semantic_feature, NUM_SEMANTIC_CHANNELS * BLOCK_SIZE * sizeof(float)); 
+ 	CHECK_CUDA(BACKWARD::render(
+ 		tile_grid,
+ 		block,
+@@ -425,6 +435,8 @@ void CudaRasterizer::Rasterizer::backward(
+ 		color_ptr,
+ 		semantic_feature,
+ 		transMat_ptr,
++		geomState.snn_activation_weights,
++		snn_thresholds,
+ 		depth_ptr,
+ 		imgState.accum_alpha,
+ 		imgState.n_contrib,
+@@ -437,9 +449,8 @@ void CudaRasterizer::Rasterizer::backward(
+ 		dL_dnormal,
+ 		dL_dopacity,
+ 		dL_dcolor,
+-		// dL_dsemantic_feature,
+-		collected_semantic_feature), debug)
+-		cudaFree(collected_semantic_feature);
++		dL_dsnn_activation_weights,
++		dL_dsnn_thresholds), debug)
+ 
+ 	// Take care of the rest of preprocessing. Was the precomputed covariance
+ 	// given to us or a scales/rot pair? If precomputed, pass that. If not,
+@@ -449,6 +460,7 @@ void CudaRasterizer::Rasterizer::backward(
+ 		(float3*)means3D,
+ 		radii,
+ 		shs,
++		snn_sh_weights,
+ 		geomState.clamped,
+ 		(glm::vec2*)scales,
+ 		(glm::vec4*)rotations,
+@@ -464,6 +476,8 @@ void CudaRasterizer::Rasterizer::backward(
+ 		dL_dtransMat,
+ 		dL_dcolor,
+ 		dL_dsh,
++		dL_dsnn_activation_weights,
++		dL_dsnn_sh_weights,
+ 		(glm::vec3*)dL_dmean3D,
+ 		(glm::vec2*)dL_dscale,
+ 		(glm::vec4*)dL_drot), debug)
+diff --git a/libs/non_diff_mechanism/cuda_rasterizer/rasterizer_impl.h b/libs/non_diff_mechanism/cuda_rasterizer/rasterizer_impl.h
+index c2143a5..32c11d6 100644
+--- a/libs/non_diff_mechanism/cuda_rasterizer/rasterizer_impl.h
++++ b/libs/non_diff_mechanism/cuda_rasterizer/rasterizer_impl.h
+@@ -38,6 +38,7 @@ namespace CudaRasterizer
+ 		float4* normal_opacity;
+ 		float* rgb;
+ 		float* semantic_feature;
++		float* snn_activation_weights;
+ 		uint32_t* point_offsets;
+ 		uint32_t* tiles_touched;
+ 
+diff --git a/libs/non_diff_mechanism/non_diff_mechanism/__init__.py b/libs/non_diff_mechanism/non_diff_mechanism/__init__.py
+index 1aa6051..ec8b826 100644
+--- a/libs/non_diff_mechanism/non_diff_mechanism/__init__.py
++++ b/libs/non_diff_mechanism/non_diff_mechanism/__init__.py
+@@ -25,6 +25,8 @@ def rasterize_gaussians(
+     sh,
+     colors_precomp,
+     semantic_feature, ###
++    snn_sh_weights,
++    snn_thresholds,
+     opacities,
+     scales,
+     rotations,
+@@ -38,6 +40,8 @@ def rasterize_gaussians(
+         sh,
+         colors_precomp,
+         semantic_feature, ###
++        snn_sh_weights,
++        snn_thresholds,
+         opacities,
+         scales,
+         rotations,
+@@ -55,6 +59,8 @@ class _RasterizeGaussians(torch.autograd.Function):
+         sh,
+         colors_precomp,
+         semantic_feature, ###
++        snn_sh_weights,
++        snn_thresholds,
+         opacities,
+         scales,
+         rotations,
+@@ -69,6 +75,8 @@ class _RasterizeGaussians(torch.autograd.Function):
+             feature_map_gt,
+             colors_precomp,
+             semantic_feature, ###
++            snn_sh_weights,
++            snn_thresholds,
+             opacities,
+             scales,
+             rotations,
+@@ -102,7 +110,7 @@ class _RasterizeGaussians(torch.autograd.Function):
+         # Keep relevant tensors for backward
+         ctx.raster_settings = raster_settings
+         ctx.num_rendered = num_rendered
+-        ctx.save_for_backward(colors_precomp, semantic_feature, means3D, feature_map, feature_map_gt, scales, rotations, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer)
++        ctx.save_for_backward(colors_precomp, semantic_feature, snn_sh_weights, snn_thresholds, means3D, feature_map, feature_map_gt, scales, rotations, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer)
+         return color, radii, depth
+ 
+     @staticmethod
+@@ -110,7 +118,7 @@ class _RasterizeGaussians(torch.autograd.Function):
+         # Restore necessary values from context
+         num_rendered = ctx.num_rendered
+         raster_settings = ctx.raster_settings
+-        colors_precomp, semantic_feature, means3D, feature_map, feature_map_gt, scales, rotations, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer = ctx.saved_tensors
++        colors_precomp, semantic_feature, snn_sh_weights, snn_thresholds, means3D, feature_map, feature_map_gt, scales, rotations, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer = ctx.saved_tensors
+         # Restructure args as C++ method expects them
+         args = (raster_settings.bg,
+                 means3D, 
+@@ -118,6 +126,8 @@ class _RasterizeGaussians(torch.autograd.Function):
+                 radii, 
+                 colors_precomp, 
+                 semantic_feature,
++                snn_sh_weights,
++                snn_thresholds,
+                 scales, 
+                 rotations, 
+                 raster_settings.scale_modifier, 
+@@ -143,13 +153,13 @@ class _RasterizeGaussians(torch.autograd.Function):
+         if raster_settings.debug:
+             cpu_args = cpu_deep_copy_tuple(args) # Copy them before they can be corrupted
+             try:
+-                grad_means2D, grad_colors_precomp, grad_opacities, grad_means3D, grad_cov3Ds_precomp, grad_sh, grad_scales, grad_rotations = _C.rasterize_gaussians_backward(*args)
++                grad_means2D, grad_colors_precomp, grad_snn_sh_weights, grad_snn_thresholds, grad_opacities, grad_means3D, grad_cov3Ds_precomp, grad_sh, grad_scales, grad_rotations = _C.rasterize_gaussians_backward(*args)
+             except Exception as ex:
+                 torch.save(cpu_args, "snapshot_bw.dump")
+                 print("\nAn error occured in backward. Writing snapshot_bw.dump for debugging.\n")
+                 raise ex
+         else:
+-             grad_means2D, grad_colors_precomp, grad_opacities, grad_means3D, grad_cov3Ds_precomp, grad_sh, grad_scales, grad_rotations = _C.rasterize_gaussians_backward(*args)
++             grad_means2D, grad_colors_precomp, grad_snn_sh_weights, grad_snn_thresholds, grad_opacities, grad_means3D, grad_cov3Ds_precomp, grad_sh, grad_scales, grad_rotations = _C.rasterize_gaussians_backward(*args)
+ 
+         grads = (
+             grad_means3D,
+@@ -158,6 +168,8 @@ class _RasterizeGaussians(torch.autograd.Function):
+             grad_sh,
+             grad_colors_precomp,
+             None, ###
++            grad_snn_sh_weights,
++            grad_snn_thresholds,
+             grad_opacities,
+             grad_scales,
+             grad_rotations,
+@@ -197,7 +209,20 @@ class GaussianRasterizer(nn.Module):
+             
+         return visible
+ 
+-    def forward(self, means3D, means2D, opacities, shs = None, semantic_feature = None, colors_precomp = None, scales = None, rotations = None, cov3D_precomp = None):
++    def forward(
++        self,
++        means3D,
++        means2D,
++        opacities,
++        shs=None,
++        semantic_feature=None,
++        snn_sh_weights=None,
++        snn_thresholds=None,
++        colors_precomp=None,
++        scales=None,
++        rotations=None,
++        cov3D_precomp=None,
++    ):
+         
+         raster_settings = self.raster_settings
+         feature_map_gt = self.feature_map_gt
+@@ -221,6 +246,12 @@ class GaussianRasterizer(nn.Module):
+             cov3D_precomp = torch.Tensor([]).cuda()
+         if feature_map_gt is None:
+             feature_map_gt = torch.Tensor([]).cuda()
++        if semantic_feature is None:
++            semantic_feature = torch.Tensor([]).cuda()
++        if snn_sh_weights is None:
++            snn_sh_weights = torch.Tensor([]).cuda()
++        if snn_thresholds is None:
++            snn_thresholds = torch.Tensor([]).cuda()
+         
+ 
+         # Invoke C++/CUDA rasterization routine
+@@ -231,10 +262,11 @@ class GaussianRasterizer(nn.Module):
+             shs,
+             colors_precomp,
+             semantic_feature,
++            snn_sh_weights,
++            snn_thresholds,
+             opacities,
+             scales, 
+             rotations,
+             cov3D_precomp,
+             raster_settings, 
+         )
+-
+diff --git a/libs/non_diff_mechanism/rasterize_points.cu b/libs/non_diff_mechanism/rasterize_points.cu
+index eaff01b..6e0624e 100644
+--- a/libs/non_diff_mechanism/rasterize_points.cu
++++ b/libs/non_diff_mechanism/rasterize_points.cu
+@@ -43,6 +43,8 @@ RasterizeGaussiansCUDA(
+ 	const torch::Tensor& feature_map_gt, /***/	
+ 	const torch::Tensor& colors,
+ 	const torch::Tensor& semantic_feature, /***/
++	const torch::Tensor& snn_sh_weights,
++	const torch::Tensor& snn_thresholds,
+ 	const torch::Tensor& opacity,
+ 	const torch::Tensor& scales,
+ 	const torch::Tensor& rotations,
+@@ -63,16 +65,24 @@ RasterizeGaussiansCUDA(
+   if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
+ 	AT_ERROR("means3D must have dimensions (num_points, 3)");
+   }
+-
+-  
+   const int P = means3D.size(0);
+   const int H = image_height;
+   const int W = image_width;
+ 
++  if (snn_sh_weights.numel() != 0 && (snn_sh_weights.ndimension() != 2 || snn_sh_weights.size(0) != P || snn_sh_weights.size(1) != SNN_SH_WEIGHT_DIM)) {
++	AT_ERROR("snn_sh_weights must have dimensions (num_points, 16)");
++  }
++  if (snn_thresholds.numel() != 0 && (snn_thresholds.ndimension() != 2 || snn_thresholds.size(0) != P || snn_thresholds.size(1) != 1)) {
++	AT_ERROR("snn_thresholds must have dimensions (num_points, 1)");
++  }
++
+   CHECK_INPUT(background);
+   CHECK_INPUT(means3D);
+   CHECK_INPUT(feature_map_gt); /***/
+   CHECK_INPUT(colors);
++  CHECK_INPUT(semantic_feature);
++  CHECK_INPUT(snn_sh_weights);
++  CHECK_INPUT(snn_thresholds);
+   CHECK_INPUT(opacity);
+   CHECK_INPUT(scales);
+   CHECK_INPUT(rotations);
+@@ -108,6 +118,10 @@ RasterizeGaussiansCUDA(
+ 	  {
+ 		M = sh.size(1);
+ 	  }
++	  const torch::Tensor snn_sh_weights_contig = snn_sh_weights.contiguous();
++	  const torch::Tensor snn_thresholds_contig = snn_thresholds.contiguous();
++	  const float* snn_sh_weights_ptr = snn_sh_weights_contig.numel() == 0 ? nullptr : snn_sh_weights_contig.data_ptr<float>();
++	  const float* snn_thresholds_ptr = snn_thresholds_contig.numel() == 0 ? nullptr : snn_thresholds_contig.data_ptr<float>();
+ 
+ 	  rendered = CudaRasterizer::Rasterizer::forward(
+ 		geomFunc,
+@@ -121,6 +135,8 @@ RasterizeGaussiansCUDA(
+ 		sh.contiguous().data_ptr<float>(),
+ 		colors.contiguous().data<float>(), 
+ 		semantic_feature.contiguous().data_ptr<float>(), /***/
++		snn_sh_weights_ptr,
++		snn_thresholds_ptr,
+ 		opacity.contiguous().data<float>(), 
+ 		scales.contiguous().data_ptr<float>(),
+ 		scale_modifier,
+@@ -141,7 +157,7 @@ RasterizeGaussiansCUDA(
+   return std::make_tuple(rendered, out_color, out_feature_map, out_others, radii, geomBuffer, binningBuffer, imgBuffer);
+ }
+ 
+-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
++std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+  RasterizeGaussiansBackwardCUDA(
+ 	 const torch::Tensor& background,
+ 	const torch::Tensor& means3D,
+@@ -149,6 +165,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
+ 	const torch::Tensor& radii,
+ 	const torch::Tensor& colors,
+ 	const torch::Tensor& semantic_feature, /***/
++	const torch::Tensor& snn_sh_weights,
++	const torch::Tensor& snn_thresholds,
+ 	const torch::Tensor& scales,
+ 	const torch::Tensor& rotations,
+ 	const float scale_modifier,
+@@ -171,12 +189,25 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
+ 	const bool debug) 
+ {
+ 
++  const int P = means3D.size(0);
++  const int H = dL_dout_color.size(1);
++  const int W = dL_dout_color.size(2);
++
++  if (snn_sh_weights.numel() != 0 && (snn_sh_weights.ndimension() != 2 || snn_sh_weights.size(0) != P || snn_sh_weights.size(1) != SNN_SH_WEIGHT_DIM)) {
++	AT_ERROR("snn_sh_weights must have dimensions (num_points, 16)");
++  }
++  if (snn_thresholds.numel() != 0 && (snn_thresholds.ndimension() != 2 || snn_thresholds.size(0) != P || snn_thresholds.size(1) != 1)) {
++	AT_ERROR("snn_thresholds must have dimensions (num_points, 1)");
++  }
++
+   CHECK_INPUT(background);
+   CHECK_INPUT(means3D);
+   CHECK_INPUT(feature_map_gt); /***/
+   CHECK_INPUT(radii);
+   CHECK_INPUT(colors);
+   CHECK_INPUT(semantic_feature);
++  CHECK_INPUT(snn_sh_weights);
++  CHECK_INPUT(snn_thresholds);
+   CHECK_INPUT(scales);
+   CHECK_INPUT(rotations);
+   CHECK_INPUT(transMat_precomp);
+@@ -188,10 +219,6 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
+   CHECK_INPUT(imageBuffer);
+   CHECK_INPUT(geomBuffer);
+ 
+-  const int P = means3D.size(0);
+-  const int H = dL_dout_color.size(1);
+-  const int W = dL_dout_color.size(2);
+-  
+   int M = 0;
+   if(sh.size(0) != 0)
+   {	
+@@ -201,6 +228,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
+   torch::Tensor dL_dmeans3D = torch::zeros({P, 3}, means3D.options());
+   torch::Tensor dL_dmeans2D = torch::zeros({P, 3}, means3D.options());
+   torch::Tensor dL_dcolors = torch::zeros({P, NUM_CHANNELS}, means3D.options());
++  torch::Tensor dL_dsnn_activation_weights = torch::zeros({P}, means3D.options());
++  torch::Tensor dL_dsnn_sh_weights = torch::zeros({P, SNN_SH_WEIGHT_DIM}, means3D.options());
++  torch::Tensor dL_dsnn_thresholds = torch::zeros({P, 1}, means3D.options());
+ //   torch::Tensor dL_dsemantic_feature = torch::zeros({P, NUM_SEMANTIC_CHANNELS}, means3D.options()); /***/
+   torch::Tensor dL_dnormal = torch::zeros({P, 3}, means3D.options());
+   torch::Tensor dL_dopacity = torch::zeros({P, 1}, means3D.options());
+@@ -211,6 +241,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
+   
+   if(P != 0)
+   {  
++	  const torch::Tensor snn_sh_weights_contig = snn_sh_weights.contiguous();
++	  const torch::Tensor snn_thresholds_contig = snn_thresholds.contiguous();
++	  const float* snn_sh_weights_ptr = snn_sh_weights_contig.numel() == 0 ? nullptr : snn_sh_weights_contig.data<float>();
++	  const float* snn_thresholds_ptr = snn_thresholds_contig.numel() == 0 ? nullptr : snn_thresholds_contig.data<float>();
+ 	  CudaRasterizer::Rasterizer::backward(P, degree, M, R,
+ 	  background.contiguous().data<float>(),
+ 	  W, H, 
+@@ -219,6 +253,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
+ 	  sh.contiguous().data<float>(),
+ 	  colors.contiguous().data<float>(),
+ 	  semantic_feature.contiguous().data<float>(), /***/
++	  snn_sh_weights_ptr,
++	  snn_thresholds_ptr,
+ 	  scales.data_ptr<float>(),
+ 	  scale_modifier,
+ 	  rotations.data_ptr<float>(),
+@@ -244,12 +280,15 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
+ 	  dL_dmeans3D.contiguous().data<float>(),
+ 	  dL_dtransMat.contiguous().data<float>(),
+ 	  dL_dsh.contiguous().data<float>(),
++	  dL_dsnn_activation_weights.contiguous().data<float>(),
++	  dL_dsnn_sh_weights.contiguous().data<float>(),
++	  dL_dsnn_thresholds.contiguous().data<float>(),
+ 	  dL_dscales.contiguous().data<float>(),
+ 	  dL_drotations.contiguous().data<float>(),
+ 	  debug);
+   }
+ 	//   dL_dsemantic_feature
+-  return std::make_tuple(dL_dmeans2D, dL_dcolors, dL_dopacity, dL_dmeans3D, dL_dtransMat, dL_dsh, dL_dscales, dL_drotations);
++  return std::make_tuple(dL_dmeans2D, dL_dcolors, dL_dsnn_sh_weights, dL_dsnn_thresholds, dL_dopacity, dL_dmeans3D, dL_dtransMat, dL_dsh, dL_dscales, dL_drotations);
+ }
+ 
+ torch::Tensor markVisible(
+diff --git a/libs/non_diff_mechanism/rasterize_points.h b/libs/non_diff_mechanism/rasterize_points.h
+index 8a55675..abd3a91 100644
+--- a/libs/non_diff_mechanism/rasterize_points.h
++++ b/libs/non_diff_mechanism/rasterize_points.h
+@@ -22,6 +22,8 @@ RasterizeGaussiansCUDA(
+ 	const torch::Tensor& feature_map_gt,
+ 	const torch::Tensor& colors,
+ 	const torch::Tensor& semantic_feature,
++	const torch::Tensor& snn_sh_weights,
++	const torch::Tensor& snn_thresholds,
+ 	const torch::Tensor& opacity,
+ 	const torch::Tensor& scales,
+ 	const torch::Tensor& rotations,
+@@ -39,7 +41,7 @@ RasterizeGaussiansCUDA(
+ 	const bool prefiltered,
+ 	const bool debug);
+ 
+-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
++std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+  RasterizeGaussiansBackwardCUDA(
+ 	 const torch::Tensor& background,
+ 	const torch::Tensor& means3D,
+@@ -47,6 +49,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
+ 	const torch::Tensor& radii,
+ 	const torch::Tensor& colors,
+ 	const torch::Tensor& semantic_feature,
++	const torch::Tensor& snn_sh_weights,
++	const torch::Tensor& snn_thresholds,
+ 	const torch::Tensor& scales,
+ 	const torch::Tensor& rotations,
+ 	const float scale_modifier,
+diff --git a/pointcloud/ply.py b/pointcloud/ply.py
+index dea8713..1a688ed 100644
+--- a/pointcloud/ply.py
++++ b/pointcloud/ply.py
+@@ -5,8 +5,10 @@ from plyfile import PlyData
+ 
+ from utils.math import BasicPointCloud
+ 
++SNN_SH_WEIGHT_DIM = 16
+ 
+-def fetchPly(path, semantic_dim: int = 32) -> BasicPointCloud:
++
++def fetchPly(path, semantic_dim: int = 32, use_livo_priors: bool = False) -> BasicPointCloud:
+     """Read a point cloud with optional semantic channels from a PLY file."""
+ 
+     plydata = PlyData.read(path)
+@@ -23,4 +25,56 @@ def fetchPly(path, semantic_dim: int = 32) -> BasicPointCloud:
+         if semantics.shape[1] != semantic_dim:
+             raise ValueError(f"PLY特征维度 ({semantics.shape[1]}) 与配置 ({semantic_dim}) 不一致")
+ 
+-    return BasicPointCloud(points=positions, colors=colors, normals=normals, semantics=semantics)
++    snn_sh_weights = None
++    snn_weight_names = [p.name for p in vertices.properties if p.name.startswith("snn_sh_weight_")]
++    if snn_weight_names:
++        snn_weight_names = sorted(snn_weight_names, key=lambda x: int(x.split("_")[-1]))
++        snn_sh_weights = np.vstack([vertices[name] for name in snn_weight_names]).T
++        if snn_sh_weights.shape[1] != SNN_SH_WEIGHT_DIM:
++            raise ValueError(f"SNN B 维度 ({snn_sh_weights.shape[1]}) 与配置 ({SNN_SH_WEIGHT_DIM}) 不一致")
++
++    property_names = {p.name for p in vertices.properties}
++    snn_thresholds = None
++    if "snn_threshold" in property_names:
++        snn_thresholds = np.asarray(vertices["snn_threshold"], dtype=np.float32)[:, None]
++
++    livo_scales = None
++    livo_rotations = None
++    livo_scale_2 = None
++    livo_covariances = None
++    livo_confidences = None
++    livo_source_flags = None
++    if use_livo_priors:
++        livo_scales = _stack_optional(vertices, property_names, ["scale_0", "scale_1"])
++        livo_rotations = _stack_optional(vertices, property_names, ["rot_0", "rot_1", "rot_2", "rot_3"])
++        if "scale_2" in property_names:
++            livo_scale_2 = np.asarray(vertices["scale_2"], dtype=np.float32)[:, None]
++        cov_names = [f"cov_{r}{c}" for r in range(3) for c in range(3)]
++        cov_flat = _stack_optional(vertices, property_names, cov_names)
++        if cov_flat is not None:
++            livo_covariances = cov_flat.reshape(-1, 3, 3)
++        confidence_names = ["normal_confidence", "geometry_confidence", "track_confidence"]
++        livo_confidences = _stack_optional(vertices, property_names, confidence_names)
++        if "source_flags" in property_names:
++            livo_source_flags = np.asarray(vertices["source_flags"], dtype=np.uint32)
++
++    return BasicPointCloud(
++        points=positions,
++        colors=colors,
++        normals=normals,
++        semantics=semantics,
++        snn_sh_weights=snn_sh_weights,
++        snn_thresholds=snn_thresholds,
++        livo_scales=livo_scales,
++        livo_rotations=livo_rotations,
++        livo_scale_2=livo_scale_2,
++        livo_covariances=livo_covariances,
++        livo_confidences=livo_confidences,
++        livo_source_flags=livo_source_flags,
++    )
++
++
++def _stack_optional(vertices, property_names: set[str], names: list[str]):
++    if not all(name in property_names for name in names):
++        return None
++    return np.vstack([np.asarray(vertices[name], dtype=np.float32) for name in names]).T
+diff --git a/tests/test_viewer.py b/tests/test_viewer.py
+index 10cc05b..5202932 100644
+--- a/tests/test_viewer.py
++++ b/tests/test_viewer.py
+@@ -2,7 +2,13 @@ import numpy as np
+ import torch
+ 
+ from core.model import GaussianModel
+-from core.viewer.adapters import FeatureColorMapper, GaussianViewerAdapter, clamp_feature_channels
++from core.viewer.adapters import (
++    FeatureColorMapper,
++    GaussianViewerAdapter,
++    clamp_feature_channels,
++    map_livo_confidence_colors,
++    map_livo_source_colors,
++)
+ from core.viewer.training_viewer import TrainingViewer
+ 
+ 
+@@ -55,6 +61,22 @@ def test_gaussian_viewer_adapter_empty_opacity_shape():
+     assert payload.opacities.shape == (0, 1)
+ 
+ 
++def test_gaussian_viewer_adapter_exposes_livo_metadata():
++    gaussians = _fake_gaussians()
++    gaussians.livo_source_flags = torch.tensor([1, 16, 13], dtype=torch.int64)
++    gaussians.livo_confidences = torch.tensor(
++        [[0.1, 0.2, 0.3], [0.2, 0.4, 0.8], [0.3, 0.6, 1.0]],
++        dtype=torch.float32,
++    )
++
++    payload = GaussianViewerAdapter(max_gaussians=3).build_payload(gaussians)
++
++    assert payload.livo_source_flags.shape == (3,)
++    assert payload.livo_confidences.shape == (3, 3)
++    assert map_livo_source_colors(payload.livo_source_flags, 3).shape == (3, 3)
++    assert map_livo_confidence_colors(payload.livo_confidences, 3).shape == (3, 3)
++
++
+ def test_training_viewer_disabled_without_viser_dependency():
+     viewer = TrainingViewer.from_config({"enabled": False})
+     assert viewer.server is None
+diff --git a/tests/test_workflow.py b/tests/test_workflow.py
+index 1c13e5b..96c6802 100644
+--- a/tests/test_workflow.py
++++ b/tests/test_workflow.py
+@@ -30,6 +30,14 @@ def _write_ply(path: Path, count: int = 3):
+             f.write("0 0 0 0 0 0 255 255 255 " + " ".join(["0"] * 32) + "\n")
+ 
+ 
++def _write_livo_marker_workspace(root: Path):
++    (root / "images_undistorted").mkdir(parents=True)
++    (root / "images_undistorted" / "00001.png").write_text("x")
++    for name in ["cameras.bin", "images.bin", "points3D.bin", "points3d_livo_init.ply"]:
++        (root / name).write_bytes(b"x")
++    (root / "livo_gaussian_init_meta.json").write_text('{"format":"fast_livo2_gaussian_neurons_init_v1"}')
++
++
+ def test_workspace_inspector_detects_stages(tmp_path):
+     root = tmp_path
+     (root / "images").mkdir()
+@@ -53,6 +61,18 @@ def test_workspace_inspector_detects_stages(tmp_path):
+     assert "train" in available_start_steps(status)
+ 
+ 
++def test_workspace_inspector_treats_livo_import_as_preprocess_and_colmap_complete(tmp_path):
++    _write_livo_marker_workspace(tmp_path)
++
++    status = WorkspaceInspector().inspect(tmp_path)
++
++    assert status.stage("preprocess").complete
++    assert status.stage("colmap").complete
++    assert "LIVO import" in status.stage("preprocess").detail
++    assert status.next_step == "features"
++    assert validate_start_step(status, "features") == "features"
++
++
+ def test_validate_start_step_rejects_missing_prerequisites(tmp_path):
+     status = WorkspaceInspector().inspect(tmp_path)
+     assert available_start_steps(status) == ["auto", "preprocess"]
+@@ -137,6 +157,24 @@ def test_pipeline_skips_completed_stage_when_overwrite_false(tmp_path):
+     assert status["stage_progress"]["total"] == 5
+ 
+ 
++def test_pipeline_skips_livo_preprocess_even_when_overwrite_true(tmp_path):
++    _write_livo_marker_workspace(tmp_path)
++    store = JobStatusStore(tmp_path / ".gaussian_neurons" / "jobs" / "job_livo_skip")
++    request = JobRequest(workspace=str(tmp_path), input_path="", start_step="preprocess")
++    cfg = _SkipConfig(tmp_path)
++    cfg.overwrite = True
++    runner = PipelineRunner(cfg, request, store)
++    runner.is_livo_workspace = True
++
++    runner._run_stage("preprocess")
++    runner._run_stage("colmap")
++
++    events = store.tail_events()
++    assert events[-2]["reason"] == "livo import"
++    assert events[-1]["reason"] == "livo import"
++    assert store.read_status()["message"].startswith("跳过 LIVO 已导入步骤")
++
++
+ def test_workflow_ui_formats_current_stage_hint():
+     text = WorkflowUI._format_status(
+         {
+diff --git a/utils/math.py b/utils/math.py
+index 84d6788..b6deed6 100644
+--- a/utils/math.py
++++ b/utils/math.py
+@@ -23,6 +23,14 @@ class BasicPointCloud(NamedTuple):
+     colors: np.array
+     normals: np.array
+     semantics: np.array = None
++    snn_sh_weights: np.array = None
++    snn_thresholds: np.array = None
++    livo_scales: np.array = None
++    livo_rotations: np.array = None
++    livo_scale_2: np.array = None
++    livo_covariances: np.array = None
++    livo_confidences: np.array = None
++    livo_source_flags: np.array = None
+ 
+ 
+ # ===== 旋转工具 (来自 colmap_loader) =====

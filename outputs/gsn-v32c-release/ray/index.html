@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#10161a">
+<title>Spikive V32C · 高斯神经元三维分割</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230d171b'/%3E%3Cg stroke='%2399ebcd' fill='none' stroke-width='2'%3E%3Cellipse cx='16' cy='16' rx='5' ry='14' transform='rotate(43 16 16)'/%3E%3Cellipse cx='16' cy='16' rx='5' ry='14' transform='rotate(-43 16 16)'/%3E%3C/g%3E%3C/svg%3E">
+<link rel="stylesheet" href="studio9.css">
+<link rel="stylesheet" href="studio28.css">
+<link rel="stylesheet" href="studio29.css">
+</head>
+<body>
+<svg width="0" height="0" aria-hidden="true" class="defs">
+<defs>
+<symbol viewBox="0 0 24 24" id="cameraIcon"><path d="M3 7h4l2-3h6l2 3h4v13H3Z"/><circle cx="12" cy="13" r="4"/></symbol>
+<symbol viewBox="0 0 24 24" id="downIcon"><path d="M4 3h13l4 4v14H3V3zM8 3v6h8V3M7 21v-8h10v8"/></symbol>
+<symbol viewBox="0 0 24 24" id="boxIcon"><path d="m12 2 9 5v10l-9 5-9-5V7Zm0 20V12m-9-5 9 5 9-5M7.5 4.5l9 5"/></symbol>
+<symbol viewBox="0 0 24 24" id="focusIcon"><path d="M3 8V4h5m8 0h5v4M3 16v4h5m8 0h5v-4"/><circle cx="12" cy="12" r="4"/></symbol>
+<symbol viewBox="0 0 24 24" id="resetIcon"><path d="M3 10a9 9 0 1 1 2 8M3 4v6h6"/></symbol>
+<symbol viewBox="0 0 24 24" id="waveIcon"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+<symbol viewBox="0 0 24 24" id="arrowIcon"><path d="M7 10l5 5 5-5"/></symbol>
+<symbol viewBox="0 0 24 24" id="chipIcon"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3M19 9h3m-3 6h3M9 9h6v6H9Z"/></symbol>
+<symbol viewBox="0 0 24 24" id="layersIcon"><path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></symbol>
+<symbol viewBox="0 0 24 24" id="moveIcon"><path d="M9 5l3-3 3 3m-3-3v20m-3-3 3 3 3-3M5 9l-3 3 3 3m-3-3h20m-3-3 3 3-3 3"/></symbol>
+<symbol viewBox="0 0 24 24" id="undoIcon"><path d="M9 4 3 10l6 6M4 10h10a6 6 0 1 1 0 12h-4"/></symbol>
+<symbol viewBox="0 0 24 24" id="clearIcon"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></symbol>
+</defs>
+</svg>
+<header>
+ <div class="brand">
+  <svg viewBox="0 0 40 40" width="38" height="38" aria-hidden="true"><ellipse cx="20" cy="20" rx="18" ry="8.4" transform="rotate(-39 20 20)"/><ellipse cx="20" cy="20" rx="18" ry="8.4" transform="rotate(39 20 20)"/><circle cx="20" cy="20" r="3.3" fill="currentColor" stroke="none"/></svg>
+  <h1>高斯神经元<span>GSN STUDIO · V32C</span></h1>
+ </div>
+ <div class="switches">
+  <label class="pick"><svg><use href="#boxIcon"/></svg><span>场景</span><select id="scene" disabled aria-label="场景"></select></label>
+  <label class="pick"><svg><use href="#chipIcon"/></svg><span>模型</span><select id="teacher" aria-label="模型"><option value="sam1">SAM 1 · H</option><option value="sam2">SAM 2.1 · L</option><option value="dinov3">DINOv3 · L</option><option value="radio">C-RADIOv4-H</option></select></label>
+ </div>
+ <div class="files">
+  <input type="file" hidden id="localFile" accept=".ply">
+  <button id="import" disabled title="在本机打开 PLY，也可以拖到窗口" aria-label="打开 PLY"><svg><path d="M3 18V5h7l2 3h9v2M3 19l3-8h16l-3 8H3Z"/></svg><span>打开 PLY</span></button>
+  <button id="snapshot" disabled title="保存当前截图" aria-label="保存截图"><svg><use href="#cameraIcon"/></svg><span>截图</span></button>
+  <button id="save" disabled title="导出选中高斯为 PLY"><svg><use href="#downIcon"/></svg>导出选区</button>
+ </div>
+</header>
+<main>
+<section class="stage" aria-label="三维点选">
+ <div class="viewport">
+  <div class="cloud" id="cloud-box"><canvas id="cloud" width="900" height="700" aria-label="点选三维高斯。按住拖动旋转，滚轮或双指推拉相机。"></canvas>
+  <span class="center" id="empty">正在加载三维场景</span></div>
+  <div class="scenehead">
+   <div class="tools"><button id="allCloud">全部高斯</button><button id="isolate">仅看选区</button></div>
+   <div class="tools"><button id="inspect14" title="查看所点高斯的三维球谐" aria-haspopup="dialog">三维球谐</button><button id="shRender" title="切换三阶视角颜色与常数颜色" aria-pressed="true">SH 3</button><button id="reset" title="重置视角" aria-label="重置视角"><svg><use href="#resetIcon"/></svg><span>复位</span></button></div>
+  </div>
+  <div class="viewportBottom">
+   <div class="tools" id="prompts28" role="group" aria-label="点选方式" hidden>
+    <button data-label="single" aria-pressed="true" title="每次点击新选一个物体"><svg><use href="#focusIcon"/></svg>单点</button>
+    <button data-label="add" aria-pressed="false" title="增加正点，也可按住 Ctrl 或 ⌘ 点击"><i>+</i>补选</button>
+    <button data-label="exclude" aria-pressed="false" title="增加负点，也可按住 Alt 点击"><i>−</i>排除</button>
+    <span></span>
+    <button id="undo28" aria-label="撤销上一个点" title="撤销上一个点 · Ctrl + Z"><svg><use href="#undoIcon"/></svg></button>
+    <button id="clear28" aria-label="清空所有点" title="清空所有点 · Esc"><svg><use href="#clearIcon"/></svg></button>
+   </div>
+   <div class="tools zoom"><button id="minus" aria-label="后移三维相机">−</button><button id="home" aria-label="恢复默认缩放">1×</button><button id="plus" aria-label="前移三维相机">+</button></div>
+  </div>
+  <div class="statebox"><span id="state" role="status" data-kind="wait">正在读取场景</span><button id="retry" hidden>重试</button><progress id="progress" hidden></progress></div>
+ </div>
+ <div class="transport">
+  <div class="assist instanceHelp"><svg><use href="#focusIcon"/></svg>点击三维模型或照片，分割一个物体</div>
+  
+  <div class="wavebox">
+   <svg class="pulseIcon"><use href="#waveIcon"/></svg><button id="play" disabled>逐拍播放</button>
+   <label for="wave" id="wave-count">第 — 拍</label><input type="range" min="0" max="1" value="0" id="wave" disabled aria-label="传播拍数"><button id="last" disabled>末拍</button>
+  </div>
+  <div class="stats"><div><span id="countTitle">已选高斯</span><b id="count">—</b></div><div><span class="timeTitle">实例解码</span><b id="ms">—</b></div></div>
+ </div>
+ <div class="statusline"><span id="gesture">点击选取 · 拖动旋转 · 滚轮或双指推拉相机</span><span id="seed"></span></div>
+</section>
+<aside>
+ <section class="inspector">
+  <div class="title"><h2><svg><use href="#focusIcon"/></svg>三维分割</h2><button id="storage12" aria-expanded="false" aria-controls="preload12">缓存场景</button></div>
+  <div id="preload12" hidden>
+   <div id="storageNote12" role="status">提前下载四个模型的高斯数据，切换时复用。以下为总大小，已缓存的包会跳过。照片仍按需加载。</div>
+   <progress id="meter12" hidden></progress>
+   <button id="local12">当前场景</button><button id="all12">全部 28 景</button>
+   <button id="cancel12" hidden>取消下载</button>
+  </div>
+  <div class="modelPath"><div id="recipe29" class="policy" aria-live="polite"></div>
+   <div><b id="modelName"></b><small id="finger"></small></div>
+   <button id="record28" hidden title="保存本次全部提示和有序发放 ID 为 JSON"><svg><use href="#downIcon"/></svg>记录</button>
+   <button id="exportModel" aria-label="下载当前教师的完整网页模型" title="下载当前模型的网页重建 PLY，含 32 维特征、三阶颜色球谐。四路支持实时语义，分类头按摘要配对"><svg><use href="#downIcon"/></svg>模型</button>
+  </div>
+  <div id="optics29" hidden>
+   <small id="opticsNote29" role="status"></small>
+   <div id="parents32" hidden><span id="population32"></span><span id="selected32"></span></div>
+  </div>
+  <div class="instanceControls">
+   <label id="engine28" hidden><span>分割版本</span><select id="decoder28" aria-label="分割版本"><optgroup label="掩码监督"><option value="w14">W14 · 定版</option><option value="v30stable">V30 · 均衡</option></optgroup><optgroup label="无掩码训练"><option value="v32c">V32C · 响应广度</option><option value="v32b">V32B · 边界校正</option><option value="v32">V32 · 跨视角联合学习</option><option value="v31">V31 · 无掩码</option><option value="free">V30 · 无掩码</option></optgroup><optgroup label="无掩码事后试验"><option value="v31r">V31R · 单脉冲校正</option><option value="v31c">V31C · 条件基线</option></optgroup><optgroup label="V31 消融"><option value="instant">V31 · 仅同拍</option><option value="short">V31 · 仅近邻</option></optgroup></select></label>
+   <label><span>点选示例</span><select id="example" disabled></select></label>
+   <label hidden><span>停止方式</span><select id="method" disabled></select></label>
+  </div>
+  <div id="info28" hidden>
+   <div class="readout"><span id="points28" aria-live="polite"></span><span id="warm28"></span></div>
+   <details id="list29" hidden><summary id="count29"></summary><div id="rows29"></div></details>
+   <div id="issue28" role="status" hidden><span></span><button id="retry28">重试</button></div>
+   <p id="hit31" role="status" style="color:var(--mint);font:12px/1.6 var(--font);margin:6px 0" hidden></p>
+   <details id="consensus32" hidden style="font:12px/1.6 var(--font);margin:6px 0;color:#a7c6bd;font-variant-numeric:tabular-nums">
+    <summary id="scope32" style="cursor:pointer"></summary>
+    <div>统计末个正点。视角数指该点在训练时可见的相机数。共见比例分别统计接收脉冲的高斯和已发放的高斯中，与该点有多个共同观测视角的占比。两组均含起点。这里只衡量观测覆盖。</div>
+   </details>
+   <p id="unseen28" role="status" hidden>末个正点没有可见特征，只标记该点，无法从它传播。请在物体另一处补选。</p>
+   <div id="run28" hidden><div><span id="metric29" title="本次查询的传播统计">传播统计</span><b id="length28"></b></div>
+   <div><span title="从点击到解码结果返回，含拾取、本机通信及等待时间">点击到结果</span><b id="end28"></b></div></div>
+  </div>
+  <div id="semBox" hidden>
+   <label id="classOpt18" title="只在点选后计算，不影响选中的高斯"><input type="checkbox" id="name18" checked><span id="nameLabel29">实时语义</span></label>
+   <div id="projectionName" style="font-size:12px;letter-spacing:.03em;color:#a7c6bd;margin-bottom:6px">实时语义</div>
+   <div class="readout"><strong id="className">点选识别类别</strong><span id="semMs">—</span></div>
+   <div id="ranking"></div>
+   <div id="evidence">从所选高斯的三维特征匹配词表</div>
+   <div id="budget18" hidden><span>射线 → 类别</span><b id="budgetTime18">—</b></div>
+   <details id="read18" hidden><summary>查看本次解码</summary><p id="stage18"></p></details>
+   <button id="exportFeature" hidden title="导出本机记录的三维特征与类别"><svg><use href="#downIcon"/></svg><span>导出点选记录</span></button>
+  </div>
+  <div class="runtime" id="timing">
+   <div><span>脉冲传播</span><b id="pulseMs">—</b></div>
+   <div><span>激活速度</span><b id="rate">—</b></div>
+  </div>
+  <div id="trace"></div>
+  <div id="retention29" hidden></div>
+ </section>
+ <section id="shPanel">
+  <div class="readout"><h2><svg><use href="#waveIcon"/></svg>球谐突触</h2><span id="shInfo">点选高斯查看突触方向</span></div>
+  <div id="spine28" hidden>
+   <div class="readout"><span id="origin28"></span><button id="large28">展开三维图</button></div>
+   <p id="links28"></p>
+   <canvas width="540" height="380" id="cell28" aria-label="所选神经元的方向突触，可拖动旋转"></canvas>
+   <div class="key28"><span>首拍激活</span><span>首拍未激活</span><span>正点</span></div>
+   <p>分枝越粗，方向响应越强。末梢指向相邻高斯，大小随连接权重 W 变化。</p>
+  </div>
+  <div id="shell" hidden>
+   <div id="shActual"></div>
+   <div class="shBody">
+    <canvas width="336" height="284" id="lobe" aria-label="突触球谐投影，可拖动旋转"></canvas>
+    <div class="shKey"><select id="degree" aria-label="突触的显示阶数"><option value="3">三阶 · 16 项</option><option value="2">二阶 · 9 项</option><option value="1">一阶 · 4 项</option><option value="0">零阶 · 1 项</option></select>
+    <span>● 首拍通过</span><span>● 首拍未过</span><button id="enlarge14">展开三维图</button></div>
+   </div>
+   <details><summary>查看表达式与系数</summary>
+    <p id="policyDetail"></p>
+    <p>沿真实出边方向 u 投影。aₗₘ = Σⱼ wᵢⱼ Yₗₘ(uᵢⱼ)。曲面半径按 |Σ aₗₘ Yₗₘ(u)| 显示，青色为正，紫色为负。线宽代表边权。切换显示阶数只改变图示。</p><code id="coef"></code>
+   </details>
+  </div>
+ </section>
+ <section class="localPanel">
+   <h2 id="localName"></h2><p id="localInfo"></p><p id="localDesc"></p>
+   <p>文件仅在本机处理。切换场景可返回内置模型。</p>
+ </section>
+ <section class="reference">
+  <div class="title"><h2><svg><use href="#cameraIcon"/></svg><span id="cameraTitle32">参考相机</span></h2><label><select id="view" aria-label="切换相机" disabled></select></label></div>
+  <div id="photo-box" class="photo"><canvas id="photo" width="862" height="644" aria-label="点选参考照片"></canvas><span id="photo-load" class="center">读取照片</span></div>
+  <div class="refTool"><label><input type="checkbox" id="overlay" checked>叠加选区</label><div class="tools zoom"><button id="minus-photo" aria-label="缩小照片">−</button><button id="home-photo" aria-label="恢复照片缩放">1×</button><button id="plus-photo" aria-label="放大照片">+</button></div></div>
+  <div id="position">点击照片选中物体</div>
+ </section>
+ <details class="settings"><summary>操作说明<svg><use href="#arrowIcon"/></svg></summary>
+  <p class="internal">点击三维场景或参考照片选取物体，切换相机查看同一组高斯。可拖动旋转，滚轮或双指推拉相机。</p>
+  <p class="internal" id="help28" hidden>单点会重新选取物体。补选增加正点，排除增加负点。每次修改，模型都会用当前所有点重新传播，最多保留 32 个三维点。可按住 Ctrl 或 ⌘ 补选，按住 Alt 排除，Ctrl + Z 撤销，Esc 清空。切换相机只改变视角。同一场景切换方案会保留原始提示点。V32C、V32B、V32 和 V31 沿点击时的真实射线校正命中行，补选与排除保留各自的相机位姿。点开提示列表可核对校正前后的点号。仅同拍和仅近邻是 V31 的两项消融。V31R 是无掩码事后试验，使用相同射线与冻结特征，按一个单位脉冲修正训练参考并重新学习突触权重和偏置。V31C 用互补视角学习条件响应，以局部与全场响应之差代替纹理能量。事后评测中，大物体漏分减少，小物体更易误选。更换模型时重新拾取末个正点的射线。W14 多点先逐点独立传播，各高斯比较正负点的最早到达拍次，负点同时或先到即排除。末拍读出只接收，不继续发放。视口的 SH 按钮仅控制视角颜色。</p>
+  <p class="legacy28">W14 在原八景提供四套独立的模型，在扩展场景使用当前场景的 SAM2 特征和 W14 突触。每次点选重新传播。同拍表示当前输入已足够，跨拍表示激活时用到了先前的输入，只收是由末拍读出选中、没有继续转发的点。停止表示主传播达到电流上限仍不能激活、末拍也没有选中的点。等待到传播结束和特征缺失的点另计。传播速度不含下载与绘制。视口的 SH 数字表示当前颜色球谐的阶数。</p>
+  <p id="helpExtra29" hidden>扩展场景只做实例点选。W14 标准复刻和 V30 均衡用训练机位的 SAM2 掩码，V30、V31、V32、V32B 和 V32C 的无掩码分支直接使用冻结的 SAM2 特征。切换版本时高斯物理行号不变，V32C、V32、V32B、V31、V31R、V31C 和 V31 的两项消融使用同一套光学参数。标明“主屏用标定相机”时，三维和参考图分别沿各自的标定射线拾取。</p>
+  <p id="radioHelp">载入场景时只预备参数。点选后，当前模型独立完成三维传播。取选中高斯的 32 维特征均值，经该模型的 MLP 和线性分类层实时计算 159 个余弦得分。分数不代表概率，未收录的类别也可能被误判。RADIO 使用同源语言对齐，SAM1、SAM2.1 和 DINOv3 的历史分类头训练时对齐过 RADIO 的连续向量，仅用于命名。可关闭实时语义。最近 100 条记录仅保存在本机。</p>
+  <p class="legacy28" id="coreExportHelp29">在原八景的 W14 下，「模型」下载当前教师的完整网页重建 PLY，含 32 维冻结特征的量化重建值。顶部「导出选区」只保存当前激活的点。四路均可在此网页实时解码。SAM2 主屏还原原始颜色，导出模型仍使用定版压缩颜色。分类头按特征摘要配对，只有 RADIO 的文件内嵌同源头。拖回本站可通过文件摘要配对场景的连接权重。拖入配套原始 PLY 时，传播改用文件中的全精度位置与特征。</p>
+  <p>拖入 PLY 可在本机点选。若含类别列，显示所选实例的多数标签。</p>
+  <p class="internal legacy28">“同一类”和“同一个”分两步处理。局部位置与冻结特征形成高斯邻域，跨视角支持决定邻域能否连通。脉冲沿连通区域生长，接收门判断边界。点击后的类别只描述选区。</p>
+  <p id="description"></p><div hidden><input type="checkbox" id="multiHit" disabled></div>
+ </details>
+</aside>
+</main>
+<dialog id="orb14" aria-labelledby="orbTitle14">
+ <div class="orbHead"><div><small id="orbId14"></small><h2 id="orbTitle14">三维球谐</h2></div>
+ <button id="close14" aria-label="关闭三维球谐">关闭</button></div>
+ <div class="orbTabs"><select id="type14" aria-label="三维响应"><option value="edges">突触方向</option><option value="rgb">渲染颜色</option><option value="kernel">传播方向核</option><option value="dendrite" hidden>神经元突触</option></select>
+ <select id="order14" aria-label="球谐阶数"><option value="3">三阶 · 16 项</option><option value="2">二阶 · 9 项</option><option value="1">一阶 · 4 项</option><option value="0">零阶 · 1 项</option></select>
+ <label id="toggle14"><input type="checkbox" checked id="rays14">出边</label><button id="spin14" aria-pressed="false">自转</button><button id="reset14">复位</button></div>
+ <div class="orbStage"><canvas id="surface14" width="980" height="730" tabindex="0" aria-label="三维球谐曲面，拖动或按方向键旋转，滚轮缩放"></canvas>
+ <div id="detail28" hidden>
+  <canvas id="neuron28" width="880" height="780" tabindex="0" aria-label="三维神经元，拖动或按方向键旋转，滚轮缩放"></canvas>
+  <section><div id="edgeHead28"><span>末梢</span><span>方向 α</span><span>权重 W</span></div>
+   <div id="edgeList28"></div><div id="inspected28"></div></section>
+ </div>
+ <div id="legend14"></div></div>
+ <p id="hint14"></p><details><summary>查看实球谐系数</summary><pre id="terms14"></pre></details>
+</dialog>
+<script src="boot12.js"></script>
+<script src="boot33.js"></script>
+<script src="optics31.js"></script>
+<script src="views31.js"></script>
+<script src="rays31.js"></script>
+<script src="plans30.js?v=f9525e9d876753ad"></script>
+<script src="lineage32.js"></script>
+<script src="colors29.js"></script>
+<script src="cache12.js"></script>
+<script src="w10splat.js"></script>
+<script src="model11.js"></script>
+<script src="heads18.js"></script>
+<script src="inference18.js"></script>
+<script src="synapse10.js"></script>
+<script src="spine29.js"></script>
+<script src="surface29.js"></script>
+<script src="prompts29.js?v=dd850a79be2eb5ad"></script>
+<script src="motion32.js"></script>
+<script src="play29.js?v=39dfaa4818eadb89"></script>
+<script src="cachetools29.js"></script>
+</body>
+</html>

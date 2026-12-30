@@ -1,0 +1,90 @@
+/*
+ * Mask-free GSN. 12 geometric neighbours, normalized frozen 32-D features.
+ * The two thresholds minimize empirical cost against a shuffled background.
+ * The incoming potential uses this beat and the immediately previous beat.
+ */
+function makePure11({n,xyz,adj},f,mode='twice'){
+ if(mode!=='twice'||n<1||n>=1048576||xyz.length!==3*n||adj.length!==12*n||f.length!==32*n)throw Error('3D field dimensions or mode');
+ const local=new Uint32Array(n*12),row=new Uint32Array(n+1),queue=new Int32Array(n);
+ const N=256,near=new Int32Array(N),nulls=new Int32Array(N);
+ const dot=(a,b)=>{let v=0;for(let k=0;k<32;k++)v+=f[32*a+k]*f[32*b+k];return Math.min(1,Math.max(-1,v))};
+ const valid=new Uint8Array(n),ready=new Uint8Array(n);
+ for(let i=0;i<n;i++){valid[i]=+(dot(i,i)>.5);row[i]=12*i}
+ row[n]=12*n;
+ let pos=0,neg=0;
+ const bin=v=>Math.min(N-1,Math.floor((v+1)*(N/2)));
+ for(let i=0;i<n;i++)if(valid[i]){
+  const h=Math.imul(i,2654435761)>>>0,j=adj[12*i+h%12],k=h%n;
+  if(valid[j]){near[bin(dot(i,j))]++;pos++}
+  if(valid[k]&&k!==i){nulls[bin(dot(i,k))]++;neg++}
+ }
+ let advantage=0,best=-Infinity,threshold=0;
+ for(let k=N/2;k<N;k++){
+  advantage+=nulls[k]/(neg||1)-near[k]/(pos||1);
+  if(advantage>best){best=advantage;threshold=(k+1)*2/N-1}
+ }
+ if(!pos||!neg||threshold>=1)threshold=.85;
+ let miss=0,fp=1,risk=Infinity,low=0,median=0;
+ for(let k=0;k<N;k++){
+  miss+=near[k]/(pos||1);fp-=nulls[k]/(neg||1);
+  const v=(k+1)*2/N-1;
+  if(fp>=.5)median=v;
+  if(v>=0&&v<=threshold&&2*miss+fp<risk){risk=2*miss+fp;low=v}
+ }
+ const xx=new Float64Array(12),yy=new Float64Array(12),zz=new Float64Array(12),sim=new Float64Array(12);
+ // Lazily compute the constant and first-degree real SH moments of the
+ // direction field. The graph stores each active outgoing edge only once.
+ function compile(i){
+  ready[i]=1;
+  let q0=0,qx=0,qy=0,qz=0,dx=0,dy=0,dz=0;
+  for(let k=0;k<12;k++){
+   const j=adj[12*i+k],a=xyz[3*j]-xyz[3*i],b=xyz[3*j+1]-xyz[3*i+1],c=xyz[3*j+2]-xyz[3*i+2];
+   const r=1/Math.sqrt(a*a+b*b+c*c||1),x=xx[k]=a*r,y=yy[k]=b*r,z=zz[k]=c*r;
+   const s=sim[k]=Math.max(0,dot(i,j));
+   dx+=x;dy+=y;dz+=z;q0+=s;qx+=s*x;qy+=s*y;qz+=s*z
+  }
+  for(let k=0;k<12;k++){
+   const j=adj[12*i+k],x=xx[k],y=yy[k],z=zz[k];
+   const q=Math.min(1,Math.max(0,(q0+x*qx+y*qy+z*qz)/(12+x*dx+y*dy+z*dz)));
+   const w=sim[k]<threshold?0:k<4?4095:Math.floor(4095*q);
+   local[12*i+k]=(j<<12)|w
+  }
+ }
+ const done=new Int32Array(n),stamp=new Int32Array(n),now=new Int32Array(n),mass=new Int32Array(n),prev=new Int32Array(n),needed=new Uint16Array(n);
+ let epoch=0;
+ function predict(seed){
+  if(seed<0)return {ids:new Int32Array(),waves:[],blocked:0,anchorMs:0,propagateMs:0};
+  if(!Number.isInteger(seed)||seed>=n)throw Error('invalid seed');
+  const start=performance.now();
+  if(epoch===2147483647){epoch=0;stamp.fill(0);done.fill(0)}
+  epoch++;
+  let a=0,b=1,t=0,blocked=0;
+  done[seed]=epoch;queue[0]=seed;const waves=[1];
+  while(a<b&&b<n){
+   const end=b;t++;
+   for(;a<end&&b<n;a++){
+    const id=queue[a];if(!ready[id])compile(id);
+    for(let k=12*id;k<12*id+12;k++){
+     const code=local[k],j=code>>>12,w=code&4095;
+     if(!w||done[j]===epoch)continue;
+     if(stamp[j]!==epoch){
+      const s=dot(seed,j);
+      if(!valid[j]||s<low){done[j]=epoch;blocked++;continue}
+      needed[j]=s>=threshold?4095:Math.ceil(4095*(1+(threshold-s)/(threshold-low)))
+     }
+     if(stamp[j]!==epoch||now[j]!==t){
+      prev[j]=stamp[j]===epoch&&now[j]===t-1?mass[j]:0;
+      now[j]=t;mass[j]=0;stamp[j]=epoch
+     }
+     mass[j]+=w;
+     if(mass[j]+prev[j]<needed[j])continue;
+     done[j]=epoch;queue[b++]=j
+    }
+   }
+   if(b>end)waves.push(b)
+  }
+  return {ids:queue.slice(0,b),waves,blocked,seedThreshold:threshold,twoThreshold:low,anchorMs:0,propagateMs:performance.now()-start}
+ }
+ return {n,d:{row,relay:local,local,dictionary:f},predict,finish(){for(let i=0;i<n;i++)if(!ready[i])compile(i)},stats:{mode,threshold,low,median,pos,neg}}
+}
+if(typeof module!=='undefined'&&module.exports)module.exports.makePure11=makePure11;

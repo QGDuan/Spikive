@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+export SPIKIVE_ROOT="${SPIKIVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}"
+export SPIKIVE_PROJECT="${SPIKIVE_PROJECT:-$SPIKIVE_ROOT/fhgs}"
+export SPIKIVE_DATA="${SPIKIVE_DATA:-$SPIKIVE_ROOT/data}"
+export PYTHON="${PYTHON:-python3}"
+export Z="$(cd "$(dirname "${BASH_SOURCE[0]}")"&&pwd)"
+export V="$(realpath "$Z/../../gsn-v12")" T="${BOUNDARY13_TMP:-/dev/shm/gsn13/boundary}" py="${BOUNDARY13_PY:-$PYTHON}"
+mkdir -p "$T"
+export LD_LIBRARY_PATH="$Z/../../../work/nvlib/lib/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
+export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=2 TMPDIR="$T" PYTHONDONTWRITEBYTECODE=1 CUDA_CACHE_PATH="$T/cuda"
+cd "$Z"

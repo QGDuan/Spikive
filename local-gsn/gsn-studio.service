@@ -1,0 +1,11 @@
+[Unit]
+Description=Gaussian Neurons local studio on loopback
+[Service]
+WorkingDirectory=%h/Spikive/local-gsn
+ExecStart=/usr/bin/node %h/Spikive/local-gsn/serve.cjs
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=true
+UMask=0077
+[Install]
+WantedBy=default.target
