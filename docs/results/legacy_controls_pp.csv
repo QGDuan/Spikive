@@ -1,0 +1,9 @@
+batch,mode,subset,arm,baseline,metric,delta_pp,lo_pp,hi_pp,up,down,ties,scenes,sources
+pooled,cross,all,V0.1,V0.0,iou,-18.6492950309,-23.4765145027,-13.5654389579,2,26,0,28,19
+pooled,cross,all,V0.0-WB,V0.0,iou,0.542242320605,-1.07278839362,3.0622139457,13,15,0,28,19
+pooled,cross,all,V0.0-WB,V0.1,iou,19.1915373515,15.0386692195,23.3044494397,27,1,0,28,19
+pooled,cross,all,V0.1,U_init_only,iou,0.904614689386,-2.7892918016,4.04888115075,16,12,0,28,19
+pooled,cross,all,U_with_mask_loss,V0.1,iou,3.28974146327,1.51026689307,5.52603451812,22,6,0,28,19
+pooled,cross,all,V0.0-WB,U_with_mask_loss,iou,15.9017958882,12.2952996232,19.534357053,27,1,0,28,19
+pooled,cross,all,U_with_mask_loss,U_init_only,iou,4.19435615266,0.178866436548,8.09708827129,18,10,0,28,19
+pooled,cross,all,U_init_only,V0.0,iou,-19.5539097203,-23.5098099111,-14.5684459039,2,26,0,28,19

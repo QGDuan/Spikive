@@ -1,0 +1,37 @@
+{
+  "non_seed": 8107564,
+  "first": 7191027,
+  "local_same": 894899,
+  "local_cross": 21638,
+  "edges": {
+    "edges": 124288224,
+    "neurons": 10357352,
+    "zero": 148466,
+    "max": 111656866,
+    "allMax": 9178283,
+    "allZero": 12043,
+    "maxRounded3": 115789302
+  },
+  "http": {
+    "port": 8793,
+    "version": "gsn-v01-direct-release",
+    "count": 1119,
+    "bytes": 5131269797,
+    "manifest": "8d19d69a3ec54c9251eae922f269fd178c5dfc2bd6a7fff7d424ccca6bf051c5",
+    "all": true
+  },
+  "browser": {
+    "scenes": 28,
+    "inputs": 29,
+    "versions": [
+      "V0.0",
+      "V0.1",
+      "V0.0-WB",
+      "V0.1M"
+    ],
+    "orderedIDs": 116,
+    "membership": 116,
+    "sameAsPreview": 116,
+    "pass": true
+  }
+}
