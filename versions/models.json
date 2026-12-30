@@ -4,33 +4,25 @@
   "release": "gsn-v01-direct-release",
   "versions": [
     {
-      "name": "V0.0", "decoder": "v0.0", "family": "V0.0", "main": true,
-      "role": "W14 定版", "address": "W14", "initial": "mask_conditioned",
-      "joint": false, "mask_in_init": true, "mask_in_joint_loss": false,
-      "runtime": "makePure11", "terminal": true,
-      "source": ["outputs/gsn-v14/code/ensembles12.py", "outputs/gsn-v12/code/syn12.py", "outputs/gsn-v14/code/time12.py", "outputs/gsn-v14/code/fit_terminal14.py", "outputs/gsn-v34/origin14/code/final14.py"]
-    },
-    {
-      "name": "V0.1", "decoder": "v0.1", "family": "V0.1", "main": true,
-      "role": "无 Mask 主流程", "address": "feature", "initial": "feature_conditioned",
-      "joint": true, "mask_in_init": false, "mask_in_joint_loss": false,
-      "runtime": "makePure11", "terminal": true, "fit": "U",
-      "source": ["outputs/spikive-0/code/clean.py", "outputs/spikive-0/code/observe.py", "outputs/spikive-0/code/traces.cjs", "outputs/spikive-0/code/joint.py"]
-    },
-    {
-      "name": "V0.0-WB", "decoder": "v0.0-wb", "family": "V0.0", "main": false,
-      "role": "原掩码联合版", "address": "W14", "initial": "reuse_W14",
-      "joint": true, "mask_in_init": true, "mask_in_joint_loss": true,
-      "runtime": "makePure11", "terminal": true, "fit": "M",
-      "legacy": {"snapshot": "baseline-before-v01m", "name": "V0.1-M", "match": "scene+teacher+sha256"},
-      "source": ["outputs/spikive-0/code/traces.cjs", "outputs/spikive-0/code/observe.py", "outputs/spikive-0/code/joint.py", "outputs/spikive-0/code/pack.py"]
-    },
-    {
-      "name": "V0.1M", "decoder": "v0.1-m", "family": "V0.1", "main": false,
-      "role": "无地址的掩码直连实验", "address": null, "initial": "zero_current",
-      "joint": true, "mask_in_init": false, "mask_in_joint_loss": true,
-      "runtime": "makeDirect01", "terminal": false, "raw_score_key": "V0.1-M",
-      "source": ["outputs/spikive-01-direct/code/base.py", "outputs/spikive-01-direct/code/train.py", "outputs/spikive-01-direct/code/pack.py", "outputs/spikive-01-direct/code/direct01.js"]
+      "name": "V0.0",
+      "decoder": "v0.0",
+      "family": "V0.0",
+      "main": true,
+      "role": "W14 定版",
+      "address": "W14",
+      "initial": "mask_conditioned",
+      "joint": false,
+      "mask_in_init": true,
+      "mask_in_joint_loss": false,
+      "runtime": "makePure11",
+      "terminal": true,
+      "source": [
+        "outputs/gsn-v14/code/ensembles12.py",
+        "outputs/gsn-v12/code/syn12.py",
+        "outputs/gsn-v14/code/time12.py",
+        "outputs/gsn-v14/code/fit_terminal14.py",
+        "outputs/gsn-v34/origin14/code/final14.py"
+      ]
     }
   ]
 }

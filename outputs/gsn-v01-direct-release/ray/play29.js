@@ -2019,7 +2019,7 @@ const prompts28=initPrompts29({$,scene,teacher,variant:variant28,dispatch:dispat
  $('scene').disabled=false;$('import').disabled=false;
  if([...$('teacher').options].some(c=>c.value===params.get('teacher')))$('teacher').value=params.get('teacher');else $('teacher').value='sam2';
  $('multiHit').checked=params.get('pick')==='ray';
- const requested=(params.get('decoder')||params.get('mode')||'').toLowerCase();
+ const requested=(params.get('decoder')||params.get('mode')||'v0.0').toLowerCase();
  const signed=params.get('synapseSha')||params.get('weightsSha');
  if(signed)pinnedLink=[...params.getAll('synapseSha'),...params.getAll('weightsSha')];
  const choice=requested==='v0.1m'?'v0.1-m':requested==='v0.1-m'&&Plans30.previous(scene(),signed)?'v0.0-wb':Object.hasOwn(Plans30.modes,requested)?requested:'v0.0';
